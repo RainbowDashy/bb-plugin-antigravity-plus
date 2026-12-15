@@ -120,9 +120,10 @@ resumes, forks, changes accounts, or shuts down.
   thread moves directories), guarded ephemeral `model/list` discovery cleanup
   (`cli.ts` passes `--ephemeral-discovery` strictly on `model/list` ACP
   launches; the proxy advertises `sessionCapabilities.delete`, answers
-  `session/delete` by sending `session/close` before calling
-  `cleanupEphemeralDiscoverySession` in `agy-fork.ts`, retries on child exit if
-  still uncleaned, and permanently disqualifies deletion on any prompt, resume,
+  `session/delete` by sending `session/close` and calling
+  `cleanupEphemeralDiscoverySession` in `agy-fork.ts` inline only when
+  `session/close` succeeds (deferring failed closes and uncleaned sessions to
+  child exit), and permanently disqualifies deletion on any prompt, resume,
   load, fork, or second `session/new`), and denied-permission follow-up on the ACP
   wire. Route proxy-originated requests through `request()` and session
   teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread

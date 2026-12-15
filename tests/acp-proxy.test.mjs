@@ -2873,7 +2873,6 @@ test('proxy ephemeral discovery advertises session/delete, closes before deletin
     assert.equal(events.filter(e => e.startsWith('delete:')).length, 1);
   }
 
-  // 2. When deleteEphemeralSession returns false during session/delete (e.g. file busy), fallback retries on process close.
   {
     let attempts = 0;
     let closeId;
@@ -2893,12 +2892,39 @@ test('proxy ephemeral discovery advertises session/delete, closes before deletin
     proxy.fromClient(line({ id: 1, method: 'session/new', params: { cwd: '/w', mcpServers: [] } }));
     proxy.fromAgent(line({ id: 1, result: { sessionId: 'disc-busy' } }));
     proxy.fromClient(line({ id: 2, method: 'session/delete', params: { sessionId: 'disc-busy' } }));
-    proxy.fromAgent(line({ id: closeId, error: { code: -32601, message: 'unsupported' } }));
+    proxy.fromAgent(line({ id: closeId, result: {} }));
     assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 2, result: {} });
-    assert.equal(attempts, 1);
-    assert.equal(proxy.cleanupRemainingEphemeralSession(), true, 'fallback cleanup retries after child exits');
+    assert.equal(attempts, 1, 'successful session/close attempts inline deletion once');
+    assert.equal(proxy.cleanupRemainingEphemeralSession(), true, 'fallback cleanup retries after child exits when inline deletion returned false');
     assert.equal(attempts, 2);
     assert.equal(proxy.cleanupRemainingEphemeralSession(), false, 'second fallback is a no-op');
+  }
+
+  {
+    let attempts = 0;
+    let closeId;
+    const toClient = [];
+    const proxy = new AgyAcpProxy({
+      toAgent: raw => {
+        const msg = JSON.parse(raw);
+        if (msg.method === 'session/close') closeId = msg.id;
+      },
+      toClient: raw => toClient.push(JSON.parse(raw)),
+      store: createInstructionStore(undefined),
+      deleteEphemeralSession: () => {
+        attempts += 1;
+        return true;
+      },
+    });
+    proxy.fromClient(line({ id: 1, method: 'session/new', params: { cwd: '/w', mcpServers: [] } }));
+    proxy.fromAgent(line({ id: 1, result: { sessionId: 'disc-close-err' } }));
+    proxy.fromClient(line({ id: 2, method: 'session/delete', params: { sessionId: 'disc-close-err' } }));
+    proxy.fromAgent(line({ id: closeId, error: { code: -32601, message: 'unsupported' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 2, result: {} });
+    assert.equal(attempts, 0, 'failed session/close must not attempt inline deletion while agy may still hold SQLite open');
+    assert.equal(proxy.cleanupRemainingEphemeralSession(), true, 'child-exit fallback cleans up after a failed session/close');
+    assert.equal(attempts, 1, 'child-exit fallback runs exactly once after a failed session/close');
+    assert.equal(proxy.cleanupRemainingEphemeralSession(), false, 'second fallback after failed session/close is a no-op');
   }
 
   // 3. Disqualification on active session methods (prompt/resume/load/fork) and second session/new.

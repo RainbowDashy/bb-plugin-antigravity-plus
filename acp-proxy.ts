@@ -1262,8 +1262,10 @@ export class AgyAcpProxy {
     }
     this.clearSession(sessionId);
     this.request("session/close", { sessionId }, response => {
-      if (response.error) {
-        this.options.log?.(`session/close before discovery cleanup failed for ${sessionId}: ${JSON.stringify(response.error)}`);
+      if (response.error || !("result" in response)) {
+        this.options.log?.(`session/close before discovery cleanup failed for ${sessionId}: ${JSON.stringify(response.error ?? response)}`);
+        reply({ result: {} });
+        return;
       }
       if (!this.ephemeralDisqualified && this.ephemeralSessionId === sessionId && !this.ephemeralCleaned) {
         try {
