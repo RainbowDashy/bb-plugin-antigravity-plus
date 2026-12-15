@@ -6,8 +6,9 @@ resumes, forks, changes accounts, or shuts down.
 
 ## Runtime rules
 
-- Read auth metadata through `auth-state.ts`. Never read credentials, token
-  files, or OS Keychain entries. Use synthetic data in tests and screenshots.
+- Read auth and binary metadata through `auth-state.ts` (`stat` only, never
+  reading file contents). Never read credentials, token files, or OS Keychain
+  entries. Use synthetic data in tests and screenshots.
 - Use `execFile` or an argument-vector `spawn` with the shell disabled and
   `windowsHide: true`. Strip `ELECTRON_RUN_AS_NODE` before launching agy or
   probing its CLI.
@@ -108,7 +109,12 @@ resumes, forks, changes accounts, or shuts down.
   older BB or CLI releases without double-reading the file.
 - `acp-proxy.ts` owns restore, fork, instruction persistence and refresh
   (capturing `session/new` `_meta` instructions and falling back to
-  `<system_instructions>` lifting), workspace directory sync via
+  `<system_instructions>` lifting), worker env coordination in
+  `createSessionInstructionsCoordinator` (`BB_ANTIGRAVITY_AUTH_STATE` for
+  fail-closed auth reload, plus `BB_ANTIGRAVITY_WORKER_STATE` for proactive
+  idle worker recycling after `agy` binary updates and bounded one-shot
+  self-healing after `executor_init_failed` turns, pinning `turn/steer` and
+  degrading safely when unproxied or unstageable), workspace directory sync via
   `agy-fork.ts` (`syncAgyConversationWorkspace` updates `trajectory_metadata_blob`
   before `session/resume`, `session/load`, and fallback `session/fork` when a
   thread moves directories), guarded ephemeral `model/list` discovery cleanup
@@ -120,7 +126,10 @@ resumes, forks, changes accounts, or shuts down.
   load, fork, or second `session/new`), and denied-permission follow-up on the ACP
   wire. Route proxy-originated requests through `request()` and session
   teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread
-  and sessions to their local profile.
+  and sessions to their local profile. `quota-limit.ts` classifies terminal
+  quota, transient 5xx, structured 4xx/501, and executor errors (`failed to
+  construct executor:` and `agent executor error:`) and notifies the coordinator
+  of `"healthy"` vs `"executor-error"` turn outcomes through `host.ts`.
 - `agy-plugins.ts` owns the `agy` plugin layout (manifest locations, `skills` entries,
   `config.json` enablement, and `.git`/`.jj` repository-root discovery) and answers `resolveNativeRoots` through `host.ts`. Keep
   the native roots contract out of `swarm-contract.ts`: `app.tsx` bundles it for the
@@ -145,7 +154,7 @@ resumes, forks, changes accounts, or shuts down.
 | Argument-vector subprocesses (`windowsHide: true`, no shell), sanitized probes, and newline-only framing (no `node:readline`) | Release gate (`scripts/subprocess-policy.mjs`) and host/proxy/probe tests | Static and behavioral |
 | Pinned `@get-bb/plugin-sdk` satisfies `engines.bbPluginSdk` | Release gate and `bb plugin types --check .` | Static |
 | Approval and restore policy | Real SDK bridge tests | Protocol |
-| Canonical presentation, host RPC schemas, and no `as any` in `dialect.ts`/`builtin-provider.ts`/`auto-compaction.ts`/`subagents.ts`/`quota-limit.ts`/`runtime-primitives.ts`/`swarm-*.ts` | TypeScript, release gate, and SDK schema tests | Type, static, and protocol |
+| Canonical presentation, host RPC schemas, and no `as any` in `auth-state.ts`/`auth-reload.ts`/`dialect.ts`/`builtin-provider.ts`/`auto-compaction.ts`/`subagents.ts`/`quota-limit.ts`/`runtime-primitives.ts`/`swarm-*.ts` | TypeScript, release gate, and SDK schema tests | Type, static, and protocol |
 | No home writes or hanging import handles | Isolated suite (Ubuntu, macOS, Windows) and derived fresh-process release gate | Process |
 | Runtime sources ship and build outputs stay out of Git | Release gate | Packaging |
 
