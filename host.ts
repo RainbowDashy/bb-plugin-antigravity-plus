@@ -76,7 +76,11 @@ function getProfileBindings() {
 }
 
 function getQuotaLimits() {
-  return quotaLimits ??= createQuotaLimitTracker();
+  return quotaLimits ??= createQuotaLimitTracker({
+    onTurnOutcome(threadId, outcome) {
+      sessionInstructions?.recordTurnOutcome(threadId, outcome);
+    },
+  });
 }
 
 function getSessionInstructions() {

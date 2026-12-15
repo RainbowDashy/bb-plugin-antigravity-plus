@@ -27,6 +27,7 @@ import {
   withSystemPrompt,
 } from '../acp-proxy.ts';
 import { resolveAntigravityLaunchSpec } from '../cli.ts';
+import { BB_ANTIGRAVITY_WORKER_STATE_ENV } from '../auth-state.ts';
 import { sessionParams, setupFakeAgy, withHost } from './host-bridge-fixture.mjs';
 
 const BLOCK = '<system_instructions>\nUse bb rules.\n</system_instructions>';
@@ -3148,4 +3149,345 @@ test('runAgyAcpProxy cleans up an ephemeral discovery stub on child exit even wi
     'child exit fallback must remove the uncleaned zero-step stub .db',
   );
   assert.deepEqual(readdirSync(brainDir), [], 'child exit fallback must remove the empty brain/<id>/ dir');
+});
+
+test('coordinator recycles idle proxied workers on agy binary upgrade and once per executor-error streak while pinning steers and degrading safely when unproxied', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'agy-worker-recycle-'));
+  try {
+    let binaryStamp = 'bin:100:1:1000';
+    const wrappedSpec = { displayName: 'Antigravity', command: process.execPath, args: ['/plugin/host.js', AGY_ACP_PROXY_FLAG, '/usr/local/bin/agy', 'acp'], env: {} };
+    const directSpec = { displayName: 'Antigravity', command: '/usr/local/bin/agy', args: ['acp'], env: {} };
+    const coord = createSessionInstructionsCoordinator({
+      resolveAppDataDir: () => undefined,
+      readAuthStateStamp: () => undefined,
+      readBinaryStamp: () => binaryStamp,
+    });
+
+    const startReq = {
+      id: 1,
+      method: 'thread/start',
+      params: {
+        threadId: 'thr_rec',
+        options: { envVars: { BB_THREAD_ID: 'thr_rec' }, providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(startReq, stateDir), undefined);
+    assert.equal(startReq.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:100:1:1000', 'thread/start stamps initial binary metadata');
+    coord.processStdoutMessage({ id: 1, result: { providerThreadId: 'sess-1' } });
+
+    binaryStamp = 'bin:200:2:2000';
+    const steerReq = {
+      id: 2,
+      method: 'turn/steer',
+      params: { threadId: 'thr_rec', options: { envVars: { BB_THREAD_ID: 'thr_rec' } } },
+    };
+    coord.handleInboundRequest(steerReq, stateDir);
+    assert.equal(steerReq.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:100:1:1000', 'mid-turn steer stays pinned to active binary stamp');
+    const spoofedSteer = {
+      id: 3,
+      method: 'turn/steer',
+      params: { threadId: 'thr_rec', options: { envVars: { [BB_ANTIGRAVITY_WORKER_STATE_ENV]: 'spoofed' } } },
+    };
+    coord.handleInboundRequest(spoofedSteer, stateDir);
+    assert.deepEqual(spoofedSteer.params.options.envVars, {}, 'spoofed worker state alone on steer is stripped back to empty');
+
+    const binTurn = {
+      id: 4,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_rec',
+        options: { envVars: { BB_THREAD_ID: 'thr_rec' }, instructions: 'Fresh rules', providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(binTurn, stateDir), undefined);
+    assert.equal(binTurn.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:200:2:2000', 'turn/start advances binary stamp after binary upgrade');
+    const pendingAfterBin = JSON.parse(readFileSync(join(stateDir, 'pending', 'thr_rec.json'), 'utf8'));
+    assert.equal(pendingAfterBin.requireRestore, true, 'binary-upgrade recycle stages requireRestore');
+    coord.processStdoutMessage({ id: 4, result: { turnId: 't-bin' } });
+
+    coord.recordTurnOutcome('thr_rec', 'executor-error');
+    const recoverTurn = {
+      id: 5,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_rec',
+        options: { envVars: { BB_THREAD_ID: 'thr_rec' }, instructions: 'Fresh rules', providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(recoverTurn, stateDir), undefined);
+    assert.equal(recoverTurn.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:200:2:2000|rec:1', 'executor error advances one-shot recovery epoch');
+    const pendingAfterRec = JSON.parse(readFileSync(join(stateDir, 'pending', 'thr_rec.json'), 'utf8'));
+    assert.equal(pendingAfterRec.requireRestore, true, 'executor-error recycle stages requireRestore');
+    coord.processStdoutMessage({ id: 5, result: { turnId: 't-rec-1' } });
+
+    coord.recordTurnOutcome('thr_rec', 'executor-error');
+    const noLoopTurn = {
+      id: 6,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_rec',
+        options: { envVars: { BB_THREAD_ID: 'thr_rec' }, providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(noLoopTurn, stateDir), undefined);
+    assert.equal(noLoopTurn.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:200:2:2000|rec:1', 'second consecutive executor error does not trigger another rebuild');
+    coord.processStdoutMessage({ id: 6, result: { turnId: 't-rec-2' } });
+
+    coord.recordTurnOutcome('thr_rec', 'healthy');
+    coord.recordTurnOutcome('thr_rec', 'executor-error');
+
+    const rejectedRebuild = {
+      id: 70,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_rec',
+        options: { envVars: { BB_THREAD_ID: 'thr_rec' }, providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(rejectedRebuild, stateDir), undefined);
+    assert.equal(rejectedRebuild.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:200:2:2000|rec:2');
+    coord.processStdoutMessage({ id: 70, error: { code: -32000, message: 'A turn is already active' } });
+
+    binaryStamp = undefined;
+    const rearmedTurn = {
+      id: 7,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_rec',
+        options: { envVars: { BB_THREAD_ID: 'thr_rec' }, providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(rearmedTurn, stateDir), undefined);
+    assert.equal(rearmedTurn.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:200:2:2000|rec:2', 'rejected rebuild preserves recovery arming and transient undefined binary stamp preserves prior binary metadata');
+    coord.recordTurnOutcome('thr_rec', 'healthy');
+    coord.processStdoutMessage({ id: 7, result: { turnId: 't-rec-3' } });
+
+    binaryStamp = 'bin:250:4:2500';
+    coord.recordTurnOutcome('thr_rec', 'executor-error');
+    const unstageableTurn = {
+      id: 71,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_rec',
+        options: { envVars: { BB_THREAD_ID: 'thr_rec' }, providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(unstageableTurn, undefined), undefined, 'unstageable stateDir degrades safely without auth error');
+    assert.equal(unstageableTurn.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:200:2:2000|rec:2', 'unstageable stateDir keeps existing worker state without unguarded rebuild');
+
+    assert.equal(coord.handleInboundRequest({ id: 72, method: 'thread/stop', params: { threadId: 'thr_rec' } }, stateDir), undefined);
+    const resumedAfterStop = {
+      id: 73,
+      method: 'thread/resume',
+      params: {
+        threadId: 'thr_rec',
+        options: { envVars: { BB_THREAD_ID: 'thr_rec' }, providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(resumedAfterStop, stateDir), undefined);
+    assert.equal(resumedAfterStop.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:250:4:2500', 'thread/stop + thread/resume clears recovery epoch and adopts current binary');
+    coord.processStdoutMessage({ id: 73, result: { providerThreadId: 'sess-1' } });
+    binaryStamp = 'bin:200:2:2000';
+
+    const directStart = {
+      id: 8,
+      method: 'thread/start',
+      params: {
+        threadId: 'thr_direct',
+        options: { envVars: { BB_THREAD_ID: 'thr_direct' }, providerOptions: { acpLaunchSpec: directSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(directStart, stateDir), undefined);
+    coord.processStdoutMessage({ id: 8, result: { providerThreadId: 'sess-direct' } });
+    binaryStamp = 'bin:300:3:3000';
+    coord.recordTurnOutcome('thr_direct', 'executor-error');
+    const directTurn = {
+      id: 9,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_direct',
+        options: { envVars: { BB_THREAD_ID: 'thr_direct' }, providerOptions: { acpLaunchSpec: directSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(directTurn, stateDir), undefined, 'direct worker must not fail with an auth error on binary/recovery');
+    assert.equal(directTurn.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:200:2:2000', 'direct worker keeps current stamp without unguarded rebuild');
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('real host bridge self-heals a wedged agy worker once after executor error and bounds retries against respawn loops', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+
+  {
+    const { root, env, launches } = setupFakeAgy(t, agent);
+    const recordFile = join(root, 'record-recover.jsonl');
+    const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    await withHost(
+      { ...env, RECORD_FILE: recordFile, AGY_TEST_POISON_EXECUTOR: 'once' },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(root, 'thr_self_heal');
+        const started = await call('thread/start', {
+          ...base,
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_self_heal' }, instructions: 'Keep history.' },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+        assert.equal(launches().length, 1);
+
+        const from1 = messages.length;
+        const turn1Res = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_heaa222222',
+          input: [{ type: 'text', text: 'poison-executor-test' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_self_heal' }, instructions: 'Keep history.' },
+        });
+        assert.ok(turn1Res.result, JSON.stringify(turn1Res));
+        const end1 = await waitFor(m => messages.indexOf(m) >= from1 && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+        assert.equal(end1.params.deltas.find(d => d.kind === 'turn.boundary')?.status, 'failed', 'turn 1 must fail on agent executor error');
+        assert.equal(launches().length, 1);
+
+        const from2 = messages.length;
+        const turn2Res = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_heaa222223',
+          input: [{ type: 'text', text: 'pls continue' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_self_heal' }, instructions: 'Keep history.' },
+        });
+        assert.ok(turn2Res.result, JSON.stringify(turn2Res));
+        const end2 = await waitFor(m => messages.indexOf(m) >= from2 && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+        assert.equal(end2.params.deltas.find(d => d.kind === 'turn.boundary')?.status, 'completed', 'turn 2 must complete after recycling wedged worker');
+        assert.equal(launches().length, 2, 'must spawn one fresh worker to recover');
+
+        const from3 = messages.length;
+        const turn3Res = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_heaa222224',
+          input: [{ type: 'text', text: 'follow-up' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_self_heal' }, instructions: 'Keep history.' },
+        });
+        assert.ok(turn3Res.result, JSON.stringify(turn3Res));
+        await waitFor(m => messages.indexOf(m) >= from3 && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+        assert.equal(launches().length, 2, 'subsequent turn must stay on the recovered worker');
+
+        const recorded = readRecorded();
+        assert.equal(recorded.filter(m => m.method === 'session/new').length, 1, 'recovery must resume existing session, never call session/new twice');
+        const restored = recorded.filter(m => (m.method === 'session/resume' || m.method === 'session/load') && m.params?.sessionId === sessionId);
+        assert.ok(restored.length >= 1, 'recovery must call session/resume or session/load for the existing sessionId');
+        assert.ok(
+          restored.some(m => String(m.params?._meta?.antigravity?.systemPrompt?.append ?? '').includes('Keep history.')),
+          'recovered worker must receive staged system instructions via _meta.antigravity.systemPrompt.append',
+        );
+      },
+    );
+  }
+
+  {
+    const { root, env, launches } = setupFakeAgy(t, agent);
+    await withHost(
+      { ...env, AGY_TEST_POISON_EXECUTOR: 'always' },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(root, 'thr_no_loop');
+        const started = await call('thread/start', {
+          ...base,
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_no_loop' } },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+        const runTurn = async (clientRequestId, text) => {
+          const from = messages.length;
+          const res = await call('turn/start', {
+            ...base,
+            providerThreadId: sessionId,
+            clientRequestId,
+            input: [{ type: 'text', text }],
+            options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_no_loop' } },
+          });
+          assert.ok(res.result, JSON.stringify(res));
+          return waitFor(m => messages.indexOf(m) >= from && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+        };
+
+        await runTurn('creq_nppp222222', 'poison-executor-test');
+        assert.equal(launches().length, 1);
+        await runTurn('creq_nppp222223', 'pls continue');
+        assert.equal(launches().length, 2, 'first retry performs one-shot worker rebuild');
+        await runTurn('creq_nppp222224', 'pls continue again');
+        assert.equal(launches().length, 2, 'second consecutive executor error must NOT respawn a third worker');
+      },
+    );
+  }
+});
+
+test('real host bridge recycles an idle agy worker on its next turn after the agy binary updates on disk', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env, launches } = setupFakeAgy(t, agent);
+  const recordFile = join(root, 'record-bin-upgrade.jsonl');
+  const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  const agyPath = join(root, 'agy');
+
+  await withHost(
+    { ...env, RECORD_FILE: recordFile },
+    async ({ call, messages, waitFor }) => {
+      const base = sessionParams(root, 'thr_bin_upgrade');
+      const started = await call('thread/start', {
+        ...base,
+        options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_bin_upgrade' }, instructions: 'Upgrade rules.' },
+      });
+      const sessionId = started.result?.providerThreadId;
+      assert.ok(sessionId);
+
+      const from1 = messages.length;
+      const t1 = await call('turn/start', {
+        ...base,
+        providerThreadId: sessionId,
+        clientRequestId: 'creq_binu222222',
+        input: [{ type: 'text', text: 'turn 1 on old binary' }],
+        options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_bin_upgrade' }, instructions: 'Upgrade rules.' },
+      });
+      assert.ok(t1.result, JSON.stringify(t1));
+      await waitFor(m => messages.indexOf(m) >= from1 && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+      assert.equal(launches().length, 1);
+
+      const upgraded = join(root, 'agy.upgraded');
+      writeFileSync(upgraded, `#!/bin/sh\n# upgraded build\nexec "${process.execPath}" "${agent}" "$@"\n`, { mode: 0o755 });
+      utimesSync(upgraded, new Date(Date.now() + 2000), new Date(Date.now() + 2000));
+      renameSync(upgraded, agyPath);
+
+      const from2 = messages.length;
+      const t2 = await call('turn/start', {
+        ...base,
+        providerThreadId: sessionId,
+        clientRequestId: 'creq_binu222223',
+        input: [{ type: 'text', text: 'turn 2 on new binary' }],
+        options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_bin_upgrade' }, instructions: 'Upgrade rules.' },
+      });
+      assert.ok(t2.result, JSON.stringify(t2));
+      await waitFor(m => messages.indexOf(m) >= from2 && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+      assert.equal(launches().length, 2, 'upgraded agy binary must recycle the idle worker on next turn/start');
+
+      const from3 = messages.length;
+      const t3 = await call('turn/start', {
+        ...base,
+        providerThreadId: sessionId,
+        clientRequestId: 'creq_binu222224',
+        input: [{ type: 'text', text: 'turn 3 steady state' }],
+        options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_bin_upgrade' }, instructions: 'Upgrade rules.' },
+      });
+      assert.ok(t3.result, JSON.stringify(t3));
+      await waitFor(m => messages.indexOf(m) >= from3 && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+      assert.equal(launches().length, 2, 'subsequent turn on the upgraded binary must not respawn again');
+
+      const recorded = readRecorded();
+      assert.equal(recorded.filter(m => m.method === 'session/new').length, 1, 'binary upgrade rebuild must preserve history via session/resume');
+      const restored = recorded.filter(m => (m.method === 'session/resume' || m.method === 'session/load') && m.params?.sessionId === sessionId);
+      assert.ok(restored.length >= 1, 'binary upgrade rebuild must restore the existing sessionId');
+      assert.ok(
+        restored.some(m => String(m.params?._meta?.antigravity?.systemPrompt?.append ?? '').includes('Upgrade rules.')),
+        'upgraded worker must receive staged system instructions via _meta.antigravity.systemPrompt.append',
+      );
+    },
+  );
 });

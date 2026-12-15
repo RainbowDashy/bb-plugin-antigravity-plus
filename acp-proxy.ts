@@ -75,7 +75,12 @@ import {
   syncAgyConversationWorkspace,
   type SqliteDatabaseClass,
 } from "./agy-fork.ts";
-import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
+import {
+  BB_ANTIGRAVITY_AUTH_STATE_ENV,
+  BB_ANTIGRAVITY_WORKER_STATE_ENV,
+  readAgyAuthStateStamp,
+  readAgyBinaryStamp,
+} from "./auth-state.ts";
 import { readNewSwarmBoardMessages, readSwarmWorkerConversationIds } from "./swarm-board.ts";
 import {
   extractMessageSummaryLine,
@@ -360,9 +365,13 @@ function readAuthEpochMarker(envVars: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
+function isHostManagedEnvKey(key: string): boolean {
+  return key === BB_ANTIGRAVITY_AUTH_STATE_ENV || key === BB_ANTIGRAVITY_WORKER_STATE_ENV;
+}
+
 function hasNonEmptyCallerEnv(envVars: unknown): envVars is Record<string, unknown> {
   if (!envVars || typeof envVars !== "object" || Array.isArray(envVars)) return false;
-  return Object.keys(envVars).some(key => key !== BB_ANTIGRAVITY_AUTH_STATE_ENV);
+  return Object.keys(envVars).some(key => !isHostManagedEnvKey(key));
 }
 
 function setEnvValue(envVars: Record<string, unknown>, key: string, value: string | undefined): void {
@@ -373,26 +382,69 @@ function setEnvValue(envVars: Record<string, unknown>, key: string, value: strin
   }
 }
 
-function writeHostAuthStateEnv(
+function writeHostWorkerEnv(
   record: Record<string, any>,
   hostAuthState: string | undefined,
+  workerState: string | undefined,
   canCreateEnvVars: boolean,
 ): void {
   const options = record.params?.options;
   if (!options || typeof options !== "object" || Array.isArray(options)) return;
   const existing = options.envVars;
-  if (existing && typeof existing === "object" && !Array.isArray(existing) && Object.keys(existing).length > 0) {
-    setEnvValue(existing as Record<string, unknown>, BB_ANTIGRAVITY_AUTH_STATE_ENV, hostAuthState);
+  if (existing && typeof existing === "object" && !Array.isArray(existing)) {
+    const envRecord = existing as Record<string, unknown>;
+    if (hasNonEmptyCallerEnv(envRecord) || canCreateEnvVars) {
+      setEnvValue(envRecord, BB_ANTIGRAVITY_AUTH_STATE_ENV, hostAuthState);
+      setEnvValue(envRecord, BB_ANTIGRAVITY_WORKER_STATE_ENV, workerState);
+    } else {
+      delete envRecord[BB_ANTIGRAVITY_AUTH_STATE_ENV];
+      delete envRecord[BB_ANTIGRAVITY_WORKER_STATE_ENV];
+    }
     return;
   }
-  if (!canCreateEnvVars || hostAuthState === undefined) return;
-  options.envVars = { [BB_ANTIGRAVITY_AUTH_STATE_ENV]: hostAuthState };
+  if (!canCreateEnvVars || (hostAuthState === undefined && workerState === undefined)) return;
+  const created: Record<string, unknown> = {};
+  setEnvValue(created, BB_ANTIGRAVITY_AUTH_STATE_ENV, hostAuthState);
+  setEnvValue(created, BB_ANTIGRAVITY_WORKER_STATE_ENV, workerState);
+  options.envVars = created;
 }
 
 function defaultResolveAppDataDir(request: unknown): string | undefined {
   const spec = (request as Record<string, any>)?.params?.options?.providerOptions?.acpLaunchSpec;
   const args = Array.isArray(spec?.args) ? spec.args.filter((arg: unknown): arg is string => typeof arg === "string") : [];
   return resolveAgyAppDataDir(args);
+}
+
+function defaultResolveBinaryPath(request: unknown): string | undefined {
+  const spec = (request as Record<string, any>)?.params?.options?.providerOptions?.acpLaunchSpec;
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) return undefined;
+  const args = Array.isArray(spec.args) ? spec.args : [];
+  let candidate: unknown;
+  if (args[1] === AGY_ACP_PROXY_FLAG) {
+    candidate = args[2] === AGY_ACP_PROXY_EPHEMERAL_DISCOVERY_FLAG ? args[3] : args[2];
+  } else {
+    candidate = spec.command;
+  }
+  if (typeof candidate !== "string") return undefined;
+  const trimmed = candidate.trim();
+  return trimmed.length > 0 && isAbsolute(trimmed) ? trimmed : undefined;
+}
+
+type ExecutorRecoveryState = "idle" | "pending-rebuild" | "rebuilt-unproven";
+
+function formatWorkerState(binaryStamp: string | undefined, recoveryEpoch: number): string | undefined {
+  const parts: string[] = [];
+  if (binaryStamp !== undefined) parts.push(binaryStamp);
+  if (recoveryEpoch > 0) parts.push(`rec:${recoveryEpoch}`);
+  return parts.length > 0 ? parts.join("|") : undefined;
+}
+
+function applyTurnOutcome(state: LiveThreadState, outcome: "healthy" | "executor-error"): void {
+  if (outcome === "healthy") {
+    state.recoveryState = "idle";
+  } else if (state.recoveryState === "idle") {
+    state.recoveryState = "pending-rebuild";
+  }
 }
 
 function isProxyActiveForRequest(record: Record<string, any>): boolean {
@@ -419,6 +471,10 @@ export interface SessionInstructionsCoordinatorOptions {
   resolveAppDataDir?: (request: unknown) => string | undefined;
   /** Optional stamp reader override for tests. Defaults to `readAgyAuthStateStamp`. */
   readAuthStateStamp?: (appDataDir: string | undefined) => string | undefined;
+  /** Resolves the absolute `agy` executable path from a resolved launch request. */
+  resolveBinaryPath?: (request: unknown) => string | undefined;
+  /** Optional binary stamp reader override for tests. Defaults to `readAgyBinaryStamp`. */
+  readBinaryStamp?: (binaryPath: string | undefined) => string | undefined;
   /** Mirrors `antigravityAcpDialect.deferBridgeTools` so restored sessions emit deferred-tool instructions only when deferral is enabled. */
   deferBridgeTools?: boolean;
 }
@@ -426,6 +482,11 @@ export interface SessionInstructionsCoordinatorOptions {
 interface LiveThreadState {
   manualEpoch: string | undefined;
   hostAuthState: string | undefined;
+  binaryPath: string | undefined;
+  binaryStamp: string | undefined;
+  recoveryEpoch: number;
+  recoveryState: ExecutorRecoveryState;
+  workerState: string | undefined;
   callerHadEnvVars: boolean;
   proxied: boolean;
   appDataDir: string | undefined;
@@ -443,24 +504,31 @@ function syncSteerAuthEnv(envVars: unknown, live: LiveThreadState): void {
   if (hasNonEmptyCallerEnv(envRecord) || !live.callerHadEnvVars) {
     setEnvValue(envRecord, AUTH_EPOCH_ENV_KEY, live.manualEpoch);
     setEnvValue(envRecord, BB_ANTIGRAVITY_AUTH_STATE_ENV, live.hostAuthState);
+    setEnvValue(envRecord, BB_ANTIGRAVITY_WORKER_STATE_ENV, live.workerState);
   } else {
     delete envRecord[BB_ANTIGRAVITY_AUTH_STATE_ENV];
+    delete envRecord[BB_ANTIGRAVITY_WORKER_STATE_ENV];
   }
 }
 
 /**
- * Tracks BB `skills/configure` roots, manual `BB_ANTIGRAVITY_AUTH_EPOCH` markers, and
- * host-observed `BB_ANTIGRAVITY_AUTH_STATE` metadata stamps per thread. Stages fresh
- * instructions on `thread/resume`, `thread/fork`, and auth-reload `turn/start` rebuilds
- * (with `requireRestore: true` whenever an auth reload marker is active or local auth state
- * changed), fails closed if the restore guard cannot be staged or the existing worker was
- * launched without the proxy, advances live auth state only after the bridge accepts the
- * request, and pins `turn/steer` to the active turn's auth state so steering never reloads a
- * worker mid-turn.
+ * Tracks BB `skills/configure` roots, manual `BB_ANTIGRAVITY_AUTH_EPOCH` markers,
+ * host-observed `BB_ANTIGRAVITY_AUTH_STATE` metadata stamps, and per-thread
+ * `BB_ANTIGRAVITY_WORKER_STATE` stamps (resolved `agy` binary metadata plus a bounded
+ * one-shot executor-error recovery epoch). Stages fresh instructions on `thread/resume`,
+ * `thread/fork`, and guarded `turn/start` worker rebuilds (with `requireRestore: true`
+ * whenever an auth reload, binary upgrade, or executor-error recovery recycles the worker).
+ * Auth reloads fail closed if the restore guard cannot be staged or the worker was launched
+ * without the proxy; binary-upgrade and executor-error recycles degrade safely by keeping
+ * the active worker when unproxied or unstageable. Advances live state only after the bridge
+ * accepts the request, and pins `turn/steer` to the active worker's env markers so steering
+ * never reloads a worker mid-turn.
  */
 export function createSessionInstructionsCoordinator(options?: SessionInstructionsCoordinatorOptions) {
   const resolveAppDataDir = options?.resolveAppDataDir ?? defaultResolveAppDataDir;
   const readStamp = options?.readAuthStateStamp ?? readAgyAuthStateStamp;
+  const resolveBinaryPath = options?.resolveBinaryPath ?? defaultResolveBinaryPath;
+  const readBinaryStamp = options?.readBinaryStamp ?? readAgyBinaryStamp;
   const deferBridgeTools = options?.deferBridgeTools === true;
   let configuredSkillRoots: ConfiguredSkillRoot[] | undefined;
   // Unbounded for loaded workers (deleted on thread/stop and thread/discard, or replaced on a new start/resume).
@@ -548,10 +616,18 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         const callerHadEnvVars = hasNonEmptyCallerEnv(envVars);
         const appDataDir = resolveAppDataDir(record);
         const hostAuthState = readStamp(appDataDir);
-        writeHostAuthStateEnv(record, hostAuthState, true);
+        const binaryPath = resolveBinaryPath(record);
+        const binaryStamp = readBinaryStamp(binaryPath);
+        const workerState = formatWorkerState(binaryStamp, 0);
+        writeHostWorkerEnv(record, hostAuthState, workerState, true);
         const nextState: LiveThreadState = {
           manualEpoch,
           hostAuthState,
+          binaryPath,
+          binaryStamp,
+          recoveryEpoch: 0,
+          recoveryState: "idle",
+          workerState,
           callerHadEnvVars,
           proxied: isProxyActiveForRequest(record),
           appDataDir,
@@ -572,6 +648,9 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         const released = releasedThreads.get(threadId);
         const appDataDir = resolveAppDataDir(record) ?? released?.appDataDir;
         const hostAuthState = readStamp(appDataDir);
+        const binaryPath = resolveBinaryPath(record);
+        const binaryStamp = readBinaryStamp(binaryPath);
+        const workerState = formatWorkerState(binaryStamp, 0);
         const autoAuthChanged = method === "thread/resume" &&
           hostAuthState !== undefined &&
           released !== undefined &&
@@ -580,10 +659,15 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         if (!stageForThread(record, threadId, stateDir, requireRestore)) {
           return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
         }
-        writeHostAuthStateEnv(record, hostAuthState, true);
+        writeHostWorkerEnv(record, hostAuthState, workerState, true);
         const nextState: LiveThreadState = {
           manualEpoch,
           hostAuthState,
+          binaryPath,
+          binaryStamp,
+          recoveryEpoch: 0,
+          recoveryState: "idle",
+          workerState,
           callerHadEnvVars,
           proxied: isProxyActiveForRequest(record),
           appDataDir,
@@ -599,7 +683,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
       }
 
       if (method === "turn/steer") {
-        // Pin steering to the active turn's auth state so neither manual reload nor login interrupts a live turn.
+        // Pin steering to the active turn's env state so auth reload, binary upgrade, or recovery never interrupts a live turn.
         const live = liveThreads.get(threadId);
         if (live) syncSteerAuthEnv(envVars, live);
         return undefined;
@@ -609,16 +693,24 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         const live = liveThreads.get(threadId);
         const appDataDir = live?.appDataDir ?? releasedThreads.get(threadId)?.appDataDir ?? resolveAppDataDir(record);
         const observedHostAuthState = readStamp(appDataDir);
+        const binaryPath = resolveBinaryPath(record) ?? live?.binaryPath;
+        const observedBinaryStamp = readBinaryStamp(binaryPath);
         const hasCallerEnv = hasNonEmptyCallerEnv(envVars);
         if (!live) {
           // Unattached turn/start (e.g. stray turn after failed resume): never overwrite releasedThreads baseline.
-          writeHostAuthStateEnv(record, observedHostAuthState, !hasCallerEnv);
+          const workerState = formatWorkerState(observedBinaryStamp, 0);
+          writeHostWorkerEnv(record, observedHostAuthState, workerState, !hasCallerEnv);
           if (reqId !== undefined) {
             pendingAuthByRequestId.set(reqId, {
               threadId,
               state: {
                 manualEpoch,
                 hostAuthState: observedHostAuthState,
+                binaryPath,
+                binaryStamp: observedBinaryStamp,
+                recoveryEpoch: 0,
+                recoveryState: "idle",
+                workerState,
                 callerHadEnvVars: hasCallerEnv,
                 proxied: isProxyActiveForRequest(record),
                 appDataDir,
@@ -631,34 +723,65 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         const canApplyHostState = hasCallerEnv || !live.callerHadEnvVars;
         const manualChanged = hasCallerEnv && manualEpoch !== live.manualEpoch;
         const hostStateChanged = canApplyHostState && effectiveHostAuthState !== live.hostAuthState;
-        if (manualChanged || hostStateChanged) {
+        const authChanged = manualChanged || hostStateChanged;
+        const binaryChanged = canApplyHostState &&
+          live.binaryStamp !== undefined &&
+          observedBinaryStamp !== undefined &&
+          observedBinaryStamp !== live.binaryStamp;
+        const recoveryRequested = canApplyHostState && live.recoveryState === "pending-rebuild";
+
+        const stageAndBuildNextState = (): LiveThreadState => {
+          const nextBinaryStamp = observedBinaryStamp ?? live.binaryStamp;
+          const nextRecoveryEpoch = recoveryRequested ? live.recoveryEpoch + 1 : live.recoveryEpoch;
+          const nextRecoveryState: ExecutorRecoveryState = recoveryRequested ? "rebuilt-unproven" : live.recoveryState;
+          const nextWorkerState = formatWorkerState(nextBinaryStamp, nextRecoveryEpoch);
+          writeHostWorkerEnv(record, effectiveHostAuthState, nextWorkerState, !live.callerHadEnvVars);
+          return {
+            manualEpoch: hasCallerEnv ? manualEpoch : live.manualEpoch,
+            hostAuthState: effectiveHostAuthState,
+            binaryPath,
+            binaryStamp: nextBinaryStamp,
+            recoveryEpoch: nextRecoveryEpoch,
+            recoveryState: nextRecoveryState,
+            workerState: nextWorkerState,
+            callerHadEnvVars: live.callerHadEnvVars,
+            proxied: live.proxied,
+            appDataDir: live.appDataDir,
+            dynamicTools: live.dynamicTools,
+          };
+        };
+
+        if (authChanged) {
           if (!live.proxied) {
             return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_DIRECT_WORKER_UNSUPPORTED } : undefined;
           }
           if (!stageForThread(record, threadId, stateDir, true, live.dynamicTools)) {
             return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
           }
-          writeHostAuthStateEnv(record, effectiveHostAuthState, !live.callerHadEnvVars);
+          const nextState = stageAndBuildNextState();
           if (reqId !== undefined) {
-            pendingAuthByRequestId.set(reqId, {
-              threadId,
-              state: {
-                manualEpoch,
-                hostAuthState: effectiveHostAuthState,
-                callerHadEnvVars: live.callerHadEnvVars,
-                proxied: live.proxied,
-                appDataDir: live.appDataDir,
-                dynamicTools: live.dynamicTools,
-              },
-            });
+            pendingAuthByRequestId.set(reqId, { threadId, state: nextState });
           }
           return undefined;
         }
-        if (canApplyHostState) {
-          writeHostAuthStateEnv(record, effectiveHostAuthState, !live.callerHadEnvVars);
+        if ((binaryChanged || recoveryRequested) && live.proxied && stageForThread(record, threadId, stateDir, true, live.dynamicTools)) {
+          const nextState = stageAndBuildNextState();
+          if (reqId !== undefined) {
+            pendingAuthByRequestId.set(reqId, { threadId, state: nextState });
+          }
+          return undefined;
         }
+        writeHostWorkerEnv(record, effectiveHostAuthState, live.workerState, !live.callerHadEnvVars);
       }
       return undefined;
+    },
+
+    recordTurnOutcome(threadId: string, outcome: "healthy" | "executor-error"): void {
+      const live = liveThreads.get(threadId);
+      if (live) applyTurnOutcome(live, outcome);
+      for (const pending of pendingAuthByRequestId.values()) {
+        if (pending.threadId === threadId) applyTurnOutcome(pending.state, outcome);
+      }
     },
 
     onSessionEnded(threadId: string, stateDir?: string): void {

@@ -2,7 +2,7 @@
 // Why: proves the proxy, run as a separate process, rewrites what agy receives.
 // Design notes: appends each received line to the file named in RECORD_FILE; answers only what the test needs.
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { createInterface } from 'node:readline';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -28,7 +28,11 @@ const appDataDir = isAbsolute(appData) ? appData : join(geminiDir, appData);
 let stepIndex = 0;
 let prompts = 0;
 let pendingSteerPromptId = null;
-if (bridgeTest) appendFileSync(process.env.AGY_TEST_SPAWNS, appDataDir + '\n');
+let spawnCount = 0;
+if (bridgeTest) {
+  appendFileSync(process.env.AGY_TEST_SPAWNS, appDataDir + '\n');
+  spawnCount = readFileSync(process.env.AGY_TEST_SPAWNS, 'utf8').trim().split('\n').filter(Boolean).length;
+}
 if (process.env.AGY_TEST_BOOTSTRAP_RECORD) {
   appendFileSync(process.env.AGY_TEST_BOOTSTRAP_RECORD, JSON.stringify({
     args: process.argv.slice(2), cwd: process.cwd(),
@@ -170,6 +174,27 @@ createInterface({ input: process.stdin }).on('line', line => {
           title: 'MCP Tool ping_demo',
           content: [{ type: 'content', content: { type: 'text', text: '{"pong":"hello"}' } }],
         },
+      } });
+      send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (process.env.AGY_TEST_POISON_EXECUTOR === 'once' || process.env.AGY_TEST_POISON_EXECUTOR === 'always') {
+      const promptText = Array.isArray(m.params?.prompt) ? m.params.prompt.map(block => block.text || '').join('\n') : '';
+      const shouldFail =
+        process.env.AGY_TEST_POISON_EXECUTOR === 'always' ||
+        (spawnCount === 1 && (promptText.includes('poison-executor-test') || promptText.includes('pls continue')));
+      if (shouldFail) {
+        const notice = promptText.includes('poison-executor-test')
+          ? '\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found\n'
+          : '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n';
+        send({ jsonrpc: '2.0', method: 'session/update', params: {
+          sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: notice } },
+        } });
+        send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+        return;
+      }
+      send({ jsonrpc: '2.0', method: 'session/update', params: {
+        sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `healthy-spawn-${spawnCount}` } },
       } });
       send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
       return;
