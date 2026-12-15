@@ -103,6 +103,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       promptText.includes('not-found-404-test') ||
       promptText.includes('unauthorized-401-test') ||
       promptText.includes('executor-init-error-test') ||
+      promptText.includes('agent-executor-error-test') ||
       promptText.includes('exit-code-404-prose-test')
     ) {
       let notice = '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h53m16s.\n';
@@ -120,6 +121,8 @@ createInterface({ input: process.stdin }).on('line', line => {
         notice = '\n⚠ UNAUTHENTICATED (code 401): Invalid credentials.\n';
       } else if (promptText.includes('executor-init-error-test')) {
         notice = '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n';
+      } else if (promptText.includes('agent-executor-error-test')) {
+        notice = '\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found\n';
       } else if (promptText.includes('exit-code-404-prose-test')) {
         notice = '\n⚠ Build failed with exit code 404.\n';
       }

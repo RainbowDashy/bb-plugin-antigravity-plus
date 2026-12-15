@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readAgyAuthStateStamp } from '../auth-state.ts';
+import { readAgyAuthStateStamp, readAgyBinaryStamp } from '../auth-state.ts';
 
 test('readAgyAuthStateStamp tracks acp-auth-state.json metadata without reading contents', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-auth-state-'));
@@ -74,5 +74,46 @@ test('host.handlers.readAuthStateStamp respects BB_ANTIGRAVITY_GEMINI_DIR and BB
     assert.equal(parsed.stamp, readAgyAuthStateStamp(appDataDir));
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('readAgyBinaryStamp tracks resolved binary metadata across atomic replaces and symlinks without reading contents', t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-binary-stamp-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  assert.equal(readAgyBinaryStamp(undefined), undefined);
+  assert.equal(readAgyBinaryStamp('   '), undefined);
+  assert.equal(readAgyBinaryStamp('agy'), undefined, 'relative command names must return undefined');
+  assert.equal(readAgyBinaryStamp(join(root, 'missing-agy')), undefined);
+  assert.equal(readAgyBinaryStamp(root), undefined, 'directories must return undefined');
+
+  const binPath = join(root, 'agy');
+  writeFileSync(binPath, '#!/bin/sh\necho secret-binary-payload-v1\n', { mode: 0o755 });
+  const stamp1 = readAgyBinaryStamp(binPath);
+  assert.ok(stamp1 && stamp1.startsWith('bin:'), `expected bin stamp, got ${stamp1}`);
+  assert.equal(stamp1.includes('secret-binary-payload'), false);
+
+  const tmpPath = join(root, 'agy.new');
+  writeFileSync(tmpPath, '#!/bin/sh\necho secret-binary-payload-v2-longer\n', { mode: 0o755 });
+  utimesSync(tmpPath, new Date(Date.now() + 2000), new Date(Date.now() + 2000));
+  renameSync(tmpPath, binPath);
+  const stamp2 = readAgyBinaryStamp(binPath);
+  assert.ok(stamp2 && stamp2.startsWith('bin:'));
+  assert.notEqual(stamp2, stamp1, 'replacing the binary must change its metadata stamp');
+
+  if (process.platform !== 'win32') {
+    const v1 = join(root, 'agy-1.5.30');
+    const v2 = join(root, 'agy-1.5.31');
+    const link = join(root, 'agy-link');
+    writeFileSync(v1, '#!/bin/sh\necho 1.5.30\n', { mode: 0o755 });
+    writeFileSync(v2, '#!/bin/sh\necho 1.5.31-updated\n', { mode: 0o755 });
+    symlinkSync(v1, link);
+    const linkStamp1 = readAgyBinaryStamp(link);
+    assert.equal(linkStamp1, readAgyBinaryStamp(v1));
+    unlinkSync(link);
+    symlinkSync(v2, link);
+    const linkStamp2 = readAgyBinaryStamp(link);
+    assert.equal(linkStamp2, readAgyBinaryStamp(v2));
+    assert.notEqual(linkStamp2, linkStamp1, 'repointing a symlinked binary must advance the stamp');
   }
 });

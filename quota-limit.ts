@@ -123,7 +123,7 @@ const SERVER_UNAVAILABLE_CUE_PATTERN =
   /\b(?:our\s+servers\b|high\s+traffic|no\s+capacity|service\s+(?:is\s+)?(?:currently\s+|temporarily\s+)?unavailable|internal\s+server\s+error|bad\s+gateway|gateway\s+timeout)\b/i;
 const HTTP_UNAVAILABLE_CODE_PATTERN =
   /(?<!\bexit(?:ed\s+with)?\s+)\b(?:status\s+code|code|http(?:\/[\d.]+)?|status)\s*[:=]?\s*(500|502|503|504)\b/i;
-const EXECUTOR_INIT_ERROR_PATTERN = /^⚠️?\s*failed to construct executor:\s*\S/;
+const EXECUTOR_INIT_ERROR_PATTERN = /^⚠️?\s*(?:failed to construct executor|agent executor error):\s*\S/;
 const UNAVAILABLE_GRPC_STATUSES: ReadonlySet<string> = new Set([
   "UNAVAILABLE",
   "INTERNAL",
@@ -409,8 +409,17 @@ interface ThreadState {
 
 type Delta = { kind?: unknown; channel?: unknown; text?: unknown; status?: unknown; [key: string]: unknown };
 
-export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
+export type QuotaTurnOutcome = "healthy" | "executor-error";
+
+export interface QuotaLimitTrackerOptions {
+  now?: () => number;
+  /** Notifies the host of terminal turn health so it can schedule or clear one-shot worker recovery. */
+  onTurnOutcome?: (threadId: string, outcome: QuotaTurnOutcome) => void;
+}
+
+export function createQuotaLimitTracker(options: QuotaLimitTrackerOptions = {}) {
   const now = options.now ?? Date.now;
+  const onTurnOutcome = options.onTurnOutcome;
   const threads = new Map<string, ThreadState>();
   const blockedThreads = new BoundedSet<string>(MAX_BLOCKED_THREADS);
 
@@ -477,6 +486,7 @@ export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
         if (delta.status !== "completed") return undefined;
         const notice = parseTerminalNotice(lastMessage, now());
         if (notice === null) {
+          onTurnOutcome?.(threadId, "healthy");
           if (!blockedThreads.delete(threadId)) return undefined;
           return [{ kind: "provider.rateLimits", rateLimits: rateLimitState("allowed", null) }, delta];
         }
@@ -497,7 +507,11 @@ export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
               failedBoundary,
             ];
           case "unavailable":
+            return [errorDelta, failedBoundary];
           case "api-error":
+            if (notice.providerCode === "executor_init_failed") {
+              onTurnOutcome?.(threadId, "executor-error");
+            }
             return [errorDelta, failedBoundary];
           default: {
             const _exhaustive: never = notice;

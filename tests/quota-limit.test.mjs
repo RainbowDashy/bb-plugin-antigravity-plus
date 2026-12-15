@@ -124,6 +124,7 @@ test('parseApiErrorNotice classifies canonical gRPC 4xx/501 and executor notices
     ['⚠ RESOURCE_EXHAUSTED (code 429): Rate limit exceeded.', 'rate-limit', 429, 'resource_exhausted'],
     ['⚠ UNIMPLEMENTED (code 501): Method is not implemented.', 'unknown', 501, 'unimplemented'],
     ['⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found', 'bad-request', null, 'executor_init_failed'],
+    ['⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found', 'bad-request', null, 'executor_init_failed'],
   ]) {
     const parsed = parseApiErrorNotice(input);
     assert.deepEqual(parsed, {
@@ -156,6 +157,8 @@ test('parseApiErrorNotice classifies canonical gRPC 4xx/501 and executor notices
     '⚠ Done. Fixed the 404 handler: previously returned NOT_FOUND (code 404) for valid ids.',
     '⚠ The agent said: failed to construct executor: foo',
     '⚠ failed to construct executor:   ',
+    '⚠ The agent said: agent executor error: foo',
+    '⚠ agent executor error:   ',
     `⚠ NOT_FOUND (code 404): ${'x'.repeat(600)}`,
     '',
   ]) {
@@ -629,6 +632,12 @@ test('the host bridge fails transient 503 and structured 4xx/executor notices an
         '⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found',
         { category: 'bad-request', providerCode: 'executor_init_failed', httpStatusCode: null },
       ],
+      [
+        'creq_9abcdefghj',
+        'agent-executor-error-test',
+        '⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found',
+        { category: 'bad-request', providerCode: 'executor_init_failed', httpStatusCode: null },
+      ],
     ]) {
       const apiErr = await runTurn(clientRequestId, prompt);
       assert.ok(!apiErr.some(delta => delta.kind === 'provider.rateLimits'), `${prompt}: must not emit rateLimits`);
@@ -640,4 +649,35 @@ test('the host bridge fails transient 503 and structured 4xx/executor notices an
       assert.equal(errEnd.error?.message, expectedMessage, prompt);
     }
   });
+});
+
+test('createQuotaLimitTracker reports healthy and executor-error turn outcomes without firing on quota, 5xx, 4xx, or non-completed boundaries', () => {
+  const outcomes = [];
+  const tracker = createQuotaLimitTracker({
+    now: () => 10_000,
+    onTurnOutcome: (threadId, outcome) => outcomes.push([threadId, outcome]),
+  });
+
+  const run = (threadId, text, status = 'completed') => tracker.processDeltas(threadId, [
+    { kind: 'item.textDelta', channel: 'agentMessage', text },
+    { kind: 'item.textClose', channel: 'agentMessage', text },
+    { kind: 'turn.boundary', status },
+  ]);
+
+  run('thr_a', 'All done.');
+  run('thr_a', '⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M535: model not found');
+  run('thr_a', '⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found');
+  run('thr_a', NOTICE);
+  run('thr_a', UNAVAILABLE_503);
+  run('thr_a', '⚠ NOT_FOUND (code 404): Requested entity was not found.');
+  run('thr_a', 'All done.', 'cancelled');
+  run('thr_a', 'All done.', 'failed');
+  run('thr_b', 'Recovered cleanly.');
+
+  assert.deepEqual(outcomes, [
+    ['thr_a', 'healthy'],
+    ['thr_a', 'executor-error'],
+    ['thr_a', 'executor-error'],
+    ['thr_b', 'healthy'],
+  ]);
 });
