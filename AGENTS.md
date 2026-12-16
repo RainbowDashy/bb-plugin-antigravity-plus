@@ -113,8 +113,9 @@ resumes, forks, changes accounts, or shuts down.
   `createSessionInstructionsCoordinator` (`BB_ANTIGRAVITY_AUTH_STATE` for
   fail-closed auth reload, plus `BB_ANTIGRAVITY_WORKER_STATE` for proactive
   idle worker recycling after `agy` binary updates and bounded one-shot
-  self-healing after `executor_init_failed` turns, pinning `turn/steer` and
-  degrading safely when unproxied or unstageable), workspace directory sync via
+  self-healing after `executor_init_failed` turns, requiring populated caller
+  `envVars` on `turn/start` when the thread started with caller `envVars`,
+  pinning `turn/steer`, and degrading safely when unproxied or unstageable), workspace directory sync via
   `agy-fork.ts` (`syncAgyConversationWorkspace` updates `trajectory_metadata_blob`
   before `session/resume`, `session/load`, and fallback `session/fork` when a
   thread moves directories), guarded ephemeral `model/list` discovery cleanup

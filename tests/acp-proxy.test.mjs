@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -3337,6 +3337,18 @@ test('coordinator recycles idle proxied workers on agy binary upgrade and once p
     };
     assert.equal(coord.handleInboundRequest(directTurn, stateDir), undefined, 'direct worker must not fail with an auth error on binary/recovery');
     assert.equal(directTurn.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:200:2:2000', 'direct worker keeps current stamp without unguarded rebuild');
+
+    const directTurnWithWrappedSpec = {
+      id: 10,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_direct',
+        options: { envVars: { BB_THREAD_ID: 'thr_direct' }, providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(directTurnWithWrappedSpec, stateDir), undefined, 'direct-started worker with wrapped turn/start must degrade without error');
+    assert.equal(directTurnWithWrappedSpec.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:200:2:2000', 'direct-started worker must not recycle even when a later turn/start carries a wrapped spec');
+    assert.equal(existsSync(join(stateDir, 'pending', 'thr_direct.json')), false, 'direct-started worker must not stage pending restore state when recycle is blocked by live.proxied');
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
   }
