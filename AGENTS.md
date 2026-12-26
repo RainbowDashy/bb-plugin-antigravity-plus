@@ -114,10 +114,12 @@ resumes, forks, changes accounts, or shuts down.
   thread moves directories), project assignment (`openAgyProject` in
   `agy-projects.ts` finds or creates the Antigravity project of the thread's BB project
   folder, which `server.ts` contributes as `BB_ANTIGRAVITY_PROJECT_DIR`, and
-  `assignAgyConversationProject` stores it in the conversation, new and natively forked sessions are closed and
-  resumed before the reply because `agy` reads the project only when it loads a
-  conversation, and a restore that cannot look up or store the project refuses the fresh
-  `session/new` BB would send next), guarded ephemeral `model/list` discovery cleanup
+  `assignAgyConversationProject` stores it in the conversation. In a matched or created
+  project, new and natively forked sessions are closed and resumed before the reply,
+  because an `agy` worker reads the project only when it loads a conversation and
+  `--process-per-session` starts a new worker for the resume. A restore that cannot look
+  up or store that project refuses the fresh `session/new` BB would send next. Without a
+  project, a restore stores `default-cli-project` and only logs a failure), guarded ephemeral `model/list` discovery cleanup
   (`cli.ts` passes `--ephemeral-discovery` strictly on `model/list` ACP
   launches; the proxy advertises `sessionCapabilities.delete`, answers
   `session/delete` by sending `session/close` before calling

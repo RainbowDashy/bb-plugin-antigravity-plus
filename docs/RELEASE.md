@@ -47,7 +47,7 @@ Run these steps on a machine with BB. The live checks also require a signed-in `
    npm run smoke -- --modes --usage --projects
    git diff --check
    ```
-   The live `--usage` check parses `agy --version`, validates the quota response with the SDK schema, and requires an `ok` result with at least one window. It uses the signed-in profile on the agent host. The `--projects` check runs real `agy` through the ACP proxy with a temporary profile and a local model, and fails when `agy` stops applying the `deny` rule of an Antigravity project.
+   The live `--usage` check parses `agy --version`, validates the quota response with the SDK schema, and requires an `ok` result with at least one window. It uses the signed-in profile on the agent host. The `--projects` check, verified on `agy 1.6.2`, runs real `agy` through the ACP proxy with a temporary profile and a local model, and fails when `agy` stops applying the `deny` rule of an Antigravity project.
 3. **Install locally into BB and verify live surfaces:**
    ```sh
    bb plugin install --yes .

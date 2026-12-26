@@ -39,7 +39,7 @@ async function withProxy(command, { geminiDir, folder, port }, run) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('BB_')));
   const child = spawn(process.execPath, [
     '--experimental-strip-types', fileURLToPath(new URL('../host.ts', import.meta.url)), AGY_ACP_PROXY_FLAG,
-    command, 'acp', '--disable-telemetry', '--gemini_dir', geminiDir,
+    command, 'acp', '--disable-telemetry', '--process-per-session', '--gemini_dir', geminiDir,
   ], {
     cwd: folder,
     env: {
@@ -111,13 +111,15 @@ export async function checkProjectRules(command) {
     assert.ok(file, 'The proxy did not create a project for the folder.');
     const project = JSON.parse(readFileSync(file, 'utf8'));
     writeFileSync(file, JSON.stringify({ ...project, permissionGrants: { permissionGrants: { deny: [`command(${COMMAND})`] } } }));
-    results.length = 0;
-    await withProxy(command, options, async ({ request, permissions }) => {
-      await request('session/resume', { ...session, sessionId });
-      await request('session/prompt', { sessionId, prompt });
-      assert.equal(permissions.length, 0, 'agy ignored the deny rule of the project and asked for the command.');
-      assert.ok(results.length > 0, 'agy did not process the command.');
-    });
+    for (const method of ['session/resume', 'session/new']) {
+      results.length = 0;
+      await withProxy(command, options, async ({ request, permissions }) => {
+        const opened = await request(method, method === 'session/resume' ? { ...session, sessionId } : session);
+        await request('session/prompt', { sessionId: opened?.sessionId ?? sessionId, prompt });
+        assert.equal(permissions.length, 0, `agy ignored the deny rule of the project after ${method} and asked for the command.`);
+        assert.ok(results.length > 0, `agy did not process the command after ${method}.`);
+      });
+    }
     assert.equal(existsSync(join(folder, 'smoke-ran')), false, 'agy ran a command that the project denies.');
     console.log('Project creation and project deny rule passed.');
   } finally {
