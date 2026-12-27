@@ -87,9 +87,10 @@ export function extractToolOutputText(event: RecordedToolEvent): string {
 }
 const first = (...values: unknown[]): string => values.find(v => typeof v === 'string' && v.trim())?.toString().trim() ?? '';
 function mergeToolEvent(previous: RecordedToolEvent | undefined, event: RecordedToolEvent): RecordedToolEvent {
+  const nextName = typeof event.name === 'string' && event.name.trim().length > 0 ? event.name : undefined;
   return {
     ...previous, ...event,
-    name: event.name ?? previous?.name,
+    name: nextName ?? previous?.name,
     title: event.title ?? previous?.title,
     kind: event.kind ?? previous?.kind,
     status: event.status ?? previous?.status,

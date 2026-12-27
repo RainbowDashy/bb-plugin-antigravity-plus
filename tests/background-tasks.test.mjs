@@ -1176,6 +1176,15 @@ test('named non-canonical MCP tools never trigger native background-task branche
   assert.deepEqual(tr.getActiveTasks('t').map(task => task.taskId), ['real-bg'], 'late update on compacted named MCP tool must not lose name and settle real-bg');
 
   tr.recordToolEvent({
+    toolCallId: 'mcp-late',
+    name: '',
+    status: 'completed',
+    rawOutput: 'late-blank-name',
+  });
+  stdout(tr, 't', { kind: 'item.close', key: { providerItemId: 'mcp-late' }, status: 'completed' });
+  assert.deepEqual(tr.getActiveTasks('t').map(task => task.taskId), ['real-bg'], 'late update with empty string name must not clobber retained MCP name');
+
+  tr.recordToolEvent({
     toolCallId: 'legacy-orphan',
     kind: 'run_command',
     status: 'in_progress',

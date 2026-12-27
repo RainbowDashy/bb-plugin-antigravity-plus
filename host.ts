@@ -35,7 +35,9 @@ function hasConcreteModel(entries: unknown): boolean {
   return entries.some(entry => {
     if (!entry || typeof entry !== "object") return false;
     const id = (entry as { id?: unknown }).id;
-    return typeof id === "string" && id.trim().length > 0 && id !== ACP_DEFAULT_MODEL_ID;
+    if (typeof id !== "string") return false;
+    const trimmed = id.trim();
+    return trimmed.length > 0 && trimmed !== ACP_DEFAULT_MODEL_ID;
   });
 }
 

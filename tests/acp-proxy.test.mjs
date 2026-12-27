@@ -3583,6 +3583,11 @@ test('instruction writers enforce the 4 MiB serialized UTF-8 byte cap for both p
   const overByOneStore = 'a'.repeat(MAX_BYTES - storeOverhead + 1);
   store.set('sess-bound', overByOneStore);
   assert.equal(
+    store.get('sess-bound'),
+    'Prior readable rules.',
+    'oversized per-session write must keep the live in-memory store aligned with the prior disk record',
+  );
+  assert.equal(
     createInstructionStore(dir, appDataDir).get('sess-bound'),
     'Prior readable rules.',
     'oversized per-session write must preserve the prior readable file on disk',
@@ -3669,4 +3674,17 @@ test('instruction writers enforce the 4 MiB serialized UTF-8 byte cap for both p
   assert.equal(coord.handleInboundRequest(binOverflow, dir), undefined, 'oversized binary-upgrade recycle must degrade safely without auth error');
   assert.equal(binOverflow.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:1:1:10', 'oversized binary-upgrade recycle must keep prior worker stamp');
   assert.equal(existsSync(join(dir, 'pending', 'thr_bound.json')), false, 'oversized binary-upgrade recycle must not write pending file');
+
+  assert.equal(coord.handleInboundRequest({
+    id: 5,
+    method: 'thread/resume',
+    params: { threadId: 'thr_non_guarded', options: { envVars: { BB_THREAD_ID: 'thr_non_guarded' }, instructions: 'Stale rules.', providerOptions: { acpLaunchSpec: wrappedSpec } } },
+  }, dir), undefined);
+  assert.equal(existsSync(join(dir, 'pending', 'thr_non_guarded.json')), true);
+  assert.equal(coord.handleInboundRequest({
+    id: 6,
+    method: 'thread/resume',
+    params: { threadId: 'thr_non_guarded', options: { envVars: { BB_THREAD_ID: 'thr_non_guarded' }, instructions: 'b'.repeat(MAX_BYTES), providerOptions: { acpLaunchSpec: wrappedSpec } } },
+  }, dir), undefined);
+  assert.equal(existsSync(join(dir, 'pending', 'thr_non_guarded.json')), false, 'oversized non-guarded thread/resume must clear any stale pending file');
 });

@@ -2048,6 +2048,7 @@ origWrite('OK\\n');
 
 test('isSyntheticDefaultOnlyModelList flags only empty or acp-default-only model/list results', () => {
   assert.equal(isSyntheticDefaultOnlyModelList({ models: [{ id: 'acp-default', displayName: 'Agent default' }], selectedOnlyModels: [] }), true);
+  assert.equal(isSyntheticDefaultOnlyModelList({ models: [{ id: ' acp-default ' }], selectedOnlyModels: [] }), true);
   assert.equal(isSyntheticDefaultOnlyModelList({ models: [], selectedOnlyModels: [] }), true);
   assert.equal(isSyntheticDefaultOnlyModelList({ models: [{ id: 'acp-default' }], selectedOnlyModels: [{ id: 'gemini-4-neon' }] }), false);
   assert.equal(isSyntheticDefaultOnlyModelList({ models: [{ id: 'gemini-4-neon' }], selectedOnlyModels: [] }), false);

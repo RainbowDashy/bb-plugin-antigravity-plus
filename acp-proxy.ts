@@ -863,14 +863,14 @@ export function createInstructionStore(
       return undefined;
     },
     set(sessionId, instructions) {
-      memory.set(sessionId, instructions);
-      const file = fileFor(sessionId);
-      if (!file || !dir) return;
       const serialized = serializeBoundedInstructionRecord({ version: 1, instructions, appDataDir });
       if (serialized === null) {
         log(`could not persist instructions for ${sessionId}: serialized record exceeds ${MAX_INSTRUCTION_FILE_BYTES} bytes`);
         return;
       }
+      memory.set(sessionId, instructions);
+      const file = fileFor(sessionId);
+      if (!file || !dir) return;
       try {
         atomicWriteFile(file, serialized);
       } catch (error) {
