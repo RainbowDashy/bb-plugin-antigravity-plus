@@ -3558,3 +3558,115 @@ test('real host bridge recycles an idle agy worker on its next turn after the ag
     },
   );
 });
+
+test('instruction writers enforce the 4 MiB serialized UTF-8 byte cap for both pending launches and per-session records', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-instr-bounds-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const MAX_BYTES = 4 * 1024 * 1024;
+  const appDataDir = '/tmp/agy-app';
+  const logs = [];
+  const store = createInstructionStore(dir, appDataDir, msg => logs.push(msg));
+
+  store.set('sess-bound', 'Prior readable rules.');
+  assert.equal(createInstructionStore(dir, appDataDir).get('sess-bound'), 'Prior readable rules.');
+
+  const storeOverhead = Buffer.byteLength(`${JSON.stringify({ version: 1, instructions: '', appDataDir })}\n`, 'utf8');
+  const exactFitStore = 'a'.repeat(MAX_BYTES - storeOverhead);
+  store.set('sess-exact', exactFitStore);
+  assert.equal(
+    Buffer.byteLength(readFileSync(join(dir, 'sess-exact.json'), 'utf8'), 'utf8'),
+    MAX_BYTES,
+    'exact 4 MiB per-session record must persist cleanly',
+  );
+  assert.equal(createInstructionStore(dir, appDataDir).get('sess-exact'), exactFitStore);
+
+  const overByOneStore = 'a'.repeat(MAX_BYTES - storeOverhead + 1);
+  store.set('sess-bound', overByOneStore);
+  assert.equal(
+    createInstructionStore(dir, appDataDir).get('sess-bound'),
+    'Prior readable rules.',
+    'oversized per-session write must preserve the prior readable file on disk',
+  );
+  assert.ok(logs.some(msg => msg.includes('sess-bound')), 'oversized per-session write must log a diagnostic');
+
+  const multibyteOver = 'é'.repeat(Math.floor(MAX_BYTES / 2) + 10);
+  store.set('sess-bound', multibyteOver);
+  assert.equal(
+    createInstructionStore(dir, appDataDir).get('sess-bound'),
+    'Prior readable rules.',
+    'multibyte UTF-8 record exceeding 4 MiB bytes despite < 4M UTF-16 code units must be rejected',
+  );
+
+  let authStamp = 'file:1:1:10';
+  let binStamp = 'bin:1:1:10';
+  const wrappedSpec = { displayName: 'Antigravity', command: process.execPath, args: ['/plugin/host.js', AGY_ACP_PROXY_FLAG, '/usr/local/bin/agy', 'acp'], env: {} };
+  const coord = createSessionInstructionsCoordinator({
+    resolveAppDataDir: () => dir,
+    readAuthStateStamp: () => authStamp,
+    readBinaryStamp: () => binStamp,
+  });
+  assert.equal(coord.handleInboundRequest({
+    id: 1,
+    method: 'thread/start',
+    params: { threadId: 'thr_bound', options: { envVars: { BB_THREAD_ID: 'thr_bound' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+  }, dir), undefined);
+  coord.processStdoutMessage({ id: 1, result: { providerThreadId: 'sess-bound' } });
+
+  const pendingOverhead = Buffer.byteLength(`${JSON.stringify({ version: 1, instructions: '', requireRestore: true })}\n`, 'utf8');
+  const exactFitPending = 'b'.repeat(MAX_BYTES - pendingOverhead);
+  const overByOnePending = 'b'.repeat(MAX_BYTES - pendingOverhead + 1);
+
+  authStamp = 'file:2:2:20';
+  const authOverflow = {
+    id: 2,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_bound',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_bound' },
+        instructions: overByOnePending,
+        providerOptions: { acpLaunchSpec: wrappedSpec },
+      },
+    },
+  };
+  const authErr = coord.handleInboundRequest(authOverflow, dir);
+  assert.ok(authErr, 'oversized guarded auth-reload pending record must fail closed instead of staging an unreadable file');
+  assert.equal(existsSync(join(dir, 'pending', 'thr_bound.json')), false, 'rejected oversized pending launch must not write file');
+
+  const authExact = {
+    id: 3,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_bound',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_bound' },
+        instructions: exactFitPending,
+        providerOptions: { acpLaunchSpec: wrappedSpec },
+      },
+    },
+  };
+  assert.equal(coord.handleInboundRequest(authExact, dir), undefined, 'exact 4 MiB guarded pending record must succeed');
+  assert.equal(
+    Buffer.byteLength(readFileSync(join(dir, 'pending', 'thr_bound.json'), 'utf8'), 'utf8'),
+    MAX_BYTES,
+  );
+  coord.processStdoutMessage({ id: 3, result: { turnId: 't-exact' } });
+  rmSync(join(dir, 'pending', 'thr_bound.json'), { force: true });
+
+  binStamp = 'bin:2:2:20';
+  const binOverflow = {
+    id: 4,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_bound',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_bound' },
+        instructions: overByOnePending,
+        providerOptions: { acpLaunchSpec: wrappedSpec },
+      },
+    },
+  };
+  assert.equal(coord.handleInboundRequest(binOverflow, dir), undefined, 'oversized binary-upgrade recycle must degrade safely without auth error');
+  assert.equal(binOverflow.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:1:1:10', 'oversized binary-upgrade recycle must keep prior worker stamp');
+  assert.equal(existsSync(join(dir, 'pending', 'thr_bound.json')), false, 'oversized binary-upgrade recycle must not write pending file');
+});

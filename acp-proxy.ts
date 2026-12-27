@@ -272,6 +272,13 @@ const pendingLaunchSchema = z.object({
 });
 type PendingLaunchRecord = Omit<z.infer<typeof pendingLaunchSchema>, "version">;
 
+const MAX_INSTRUCTION_FILE_BYTES = 4 * 1024 * 1024;
+
+function serializeBoundedInstructionRecord(record: unknown): string | null {
+  const serialized = `${JSON.stringify(record)}\n`;
+  return Buffer.byteLength(serialized, "utf8") <= MAX_INSTRUCTION_FILE_BYTES ? serialized : null;
+}
+
 /** Stages fresh launch instructions / restore guards for a resumed, forked, or auth-reloaded thread. */
 function writePendingLaunch(
   stateDir: string | undefined,
@@ -280,8 +287,10 @@ function writePendingLaunch(
 ): boolean {
   const file = pendingInstructionsFile(stateDir, threadId);
   if (!file || !stateDir) return false;
+  const serialized = serializeBoundedInstructionRecord({ version: 1, ...record });
+  if (serialized === null) return false;
   try {
-    atomicWriteFile(file, `${JSON.stringify({ version: 1, ...record })}\n`);
+    atomicWriteFile(file, serialized);
     return true;
   } catch {
     return false;
@@ -293,8 +302,6 @@ function clearPendingInstructions(stateDir: string | undefined, threadId: unknow
   if (!file) return;
   try { rmSync(file, { force: true }); } catch { /* Best effort. */ }
 }
-
-const MAX_INSTRUCTION_FILE_BYTES = 4 * 1024 * 1024;
 
 /** Reads and unlinks staged launch state for this proxy's thread, if present. */
 function consumePendingLaunch(
@@ -574,6 +581,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         ...(fresh !== undefined ? { instructions: fresh } : {}),
         ...(requireRestore ? { requireRestore: true } : {}),
       });
+      if (!written && !requireRestore) clearPendingInstructions(stateDir, threadId);
       return !requireRestore || written;
     }
     clearPendingInstructions(stateDir, threadId);
@@ -858,8 +866,13 @@ export function createInstructionStore(
       memory.set(sessionId, instructions);
       const file = fileFor(sessionId);
       if (!file || !dir) return;
+      const serialized = serializeBoundedInstructionRecord({ version: 1, instructions, appDataDir });
+      if (serialized === null) {
+        log(`could not persist instructions for ${sessionId}: serialized record exceeds ${MAX_INSTRUCTION_FILE_BYTES} bytes`);
+        return;
+      }
       try {
-        atomicWriteFile(file, `${JSON.stringify({ version: 1, instructions, appDataDir })}\n`);
+        atomicWriteFile(file, serialized);
       } catch (error) {
         log(`could not persist instructions for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
       }
