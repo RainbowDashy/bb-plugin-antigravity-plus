@@ -10,7 +10,7 @@ import {
   providerInstallationRunResultSchema,
   providerInstallationStatusSchema,
 } from '@get-bb/plugin-sdk/provider-bridge';
-import { findEmptyLocalImageError } from '../host.ts';
+import { findEmptyLocalImageError, isSyntheticDefaultOnlyModelList } from '../host.ts';
 import { BB_SUBAGENT_DELEGATION_INSTRUCTIONS } from '../subagents.ts';
 import { sessionParams, setupFakeAgy, withHost } from './host-bridge-fixture.mjs';
 
@@ -2044,4 +2044,14 @@ origWrite('OK\\n');
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.match(result.stdout, /OK/);
+});
+
+test('isSyntheticDefaultOnlyModelList flags only empty or acp-default-only model/list results', () => {
+  assert.equal(isSyntheticDefaultOnlyModelList({ models: [{ id: 'acp-default', displayName: 'Agent default' }], selectedOnlyModels: [] }), true);
+  assert.equal(isSyntheticDefaultOnlyModelList({ models: [], selectedOnlyModels: [] }), true);
+  assert.equal(isSyntheticDefaultOnlyModelList({ models: [{ id: 'acp-default' }], selectedOnlyModels: [{ id: 'gemini-4-neon' }] }), false);
+  assert.equal(isSyntheticDefaultOnlyModelList({ models: [{ id: 'gemini-4-neon' }], selectedOnlyModels: [] }), false);
+  assert.equal(isSyntheticDefaultOnlyModelList({ models: [{ id: 'acp-default' }, { id: 'gemini-4-neon' }] }), false);
+  assert.equal(isSyntheticDefaultOnlyModelList(null), false);
+  assert.equal(isSyntheticDefaultOnlyModelList({}), false);
 });

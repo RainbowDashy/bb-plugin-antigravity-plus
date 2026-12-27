@@ -10,7 +10,7 @@ import { homedir } from 'node:os';
 
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
 const bridgeTest = Boolean(process.env.AGY_TEST_SPAWNS);
-const sessionId = process.env.AGY_TEST_MODEL_DISCOVERY === '1'
+const sessionId = (process.env.AGY_TEST_MODEL_DISCOVERY === '1' || process.env.AGY_TEST_MODEL_DISCOVERY === 'empty')
   ? randomUUID()
   : bridgeTest
     ? '9a6a33d2-0afa-4caa-9e67-30de71f632d5'
@@ -58,7 +58,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   } });
   if (m.method === 'authenticate') send({ jsonrpc: '2.0', id: m.id, result: {} });
   if (m.method === 'session/new') {
-    if (process.env.AGY_TEST_MODEL_DISCOVERY === '1') {
+    if (process.env.AGY_TEST_MODEL_DISCOVERY === '1' || process.env.AGY_TEST_MODEL_DISCOVERY === 'empty') {
       mkdirSync(join(appDataDir, 'conversations'), { recursive: true });
       mkdirSync(join(appDataDir, 'brain', sessionId, '.user_uploaded'), { recursive: true });
       mkdirSync(join(appDataDir, 'brain', sessionId, 'scratch'), { recursive: true });
@@ -67,6 +67,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       db.exec('CREATE TABLE trajectory_meta (trajectory_id text, cascade_id text)');
       db.exec('CREATE TABLE steps (idx integer PRIMARY KEY)');
       db.close();
+      if (process.env.AGY_TEST_MODEL_DISCOVERY === 'empty') {
+        send({ jsonrpc: '2.0', id: m.id, result: { sessionId } });
+        return;
+      }
       send({
         jsonrpc: '2.0',
         id: m.id,

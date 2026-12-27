@@ -3122,6 +3122,35 @@ test('real host bridge model/list populates known reasoning ladders and cleans u
   assert.deepEqual(listBrains(), [realSessionId], 'real thread brain dir must survive proxy child exit');
 });
 
+test('real host bridge model/list rejects synthetic acp-default fallback so transient discovery failures preserve cached models', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env } = setupFakeAgy(t, agent);
+  const conversationsDir = join(env.HOME, '.gemini', 'antigravity-cli', 'conversations');
+  const brainDir = join(env.HOME, '.gemini', 'antigravity-cli', 'brain');
+  const listDir = dir => {
+    try { return readdirSync(dir); } catch { return []; }
+  };
+
+  await withHost(
+    { ...env, AGY_TEST_MODEL_DISCOVERY: 'empty' },
+    async ({ call }) => {
+      const reply = await call('model/list', {
+        cwd: root,
+        providerOptions: {
+          acpDialect: 'antigravity-plus',
+          acpLaunchSpec: { displayName: 'Fake agy', command: 'agy', args: ['acp', '--disable-telemetry'], env: {} },
+        },
+        envVars: {},
+      });
+      assert.equal(reply.result, undefined, `must not succeed with acp-default fallback: ${JSON.stringify(reply)}`);
+      assert.equal(reply.error?.code, -32000, `must return JSON-RPC -32000 error: ${JSON.stringify(reply)}`);
+      assert.match(reply.error?.message ?? '', /no concrete models/i);
+      assert.deepEqual(listDir(conversationsDir).filter(name => name.endsWith('.db')), [], 'failed discovery must still clean its 0-step stub .db');
+      assert.deepEqual(listDir(brainDir), [], 'failed discovery must still clean its empty brain dir');
+    },
+  );
+});
+
 test('runAgyAcpProxy cleans up an ephemeral discovery stub on child exit even without session/delete', async t => {
   const root = mkdtempSync(join(tmpdir(), 'agy-proxy-close-fallback-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

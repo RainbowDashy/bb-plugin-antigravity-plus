@@ -26,6 +26,30 @@ import { fileURLToPath } from "node:url";
 const isAcpProxyProcess = process.argv[2] === AGY_ACP_PROXY_FLAG;
 const MAX_TRACKED_SANDBOX_ESCAPES = 500;
 const LOCAL_IMAGE_INPUT_METHODS = new Set(["thread/start", "turn/start", "turn/steer"]);
+const ACP_DEFAULT_MODEL_ID = "acp-default";
+const MODEL_LIST_FALLBACK_ERROR =
+  "Antigravity model discovery returned no concrete models; keeping the cached model catalog.";
+
+function hasConcreteModel(entries: unknown): boolean {
+  if (!Array.isArray(entries)) return false;
+  return entries.some(entry => {
+    if (!entry || typeof entry !== "object") return false;
+    const id = (entry as { id?: unknown }).id;
+    return typeof id === "string" && id.trim().length > 0 && id !== ACP_DEFAULT_MODEL_ID;
+  });
+}
+
+/**
+ * Returns true when a `model/list` result contains no concrete Antigravity models (empty or only
+ * BB's synthetic `acp-default` fallback), so the host rejects transient discovery failures instead
+ * of letting BB overwrite its cached multi-model catalog.
+ */
+export function isSyntheticDefaultOnlyModelList(result: unknown): boolean {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const record = result as { models?: unknown; selectedOnlyModels?: unknown };
+  if (!Array.isArray(record.models)) return false;
+  return !hasConcreteModel(record.models) && !hasConcreteModel(record.selectedOnlyModels);
+}
 
 export function findEmptyLocalImageError(parsed: unknown): { id: string | number; message: string } | null {
   if (!parsed || typeof parsed !== "object") return null;
@@ -504,6 +528,7 @@ interface PendingThreadTeardown {
 const pendingPolicyRequestsByThread = new Map<string, PendingPolicyRequest[]>();
 const pendingPolicyThreadByRequestId = new BoundedMap<string | number, string>(MAX_PENDING_POLICY_COMMITS);
 const pendingThreadTeardowns = new BoundedMap<string | number, PendingThreadTeardown>(MAX_PENDING_POLICY_COMMITS);
+const pendingModelListRequestIds = new BoundedSet<string | number>(MAX_PENDING_POLICY_COMMITS);
 
 function commitThreadTeardown({ method, threadId, request }: PendingThreadTeardown): string[] {
   getProfileBindings().handleRequest(request);
@@ -598,6 +623,7 @@ function processBridgeOutputLine(line: string): string[] {
   // rewritten into STATE_ERROR or MISMATCH discards pending policy and preserves releasedThreads.
   const profileChanged = getProfileBindings().processStdoutMessage(message);
   let teardownDeltaLines: string[] = [];
+  let modelListChanged = false;
   if (
     message &&
     !message.method &&
@@ -615,6 +641,11 @@ function processBridgeOutputLine(line: string): string[] {
       if (!message.error) {
         teardownDeltaLines = commitThreadTeardown(pendingTeardown);
       }
+    }
+    if (pendingModelListRequestIds.delete(message.id) && !message.error && isSyntheticDefaultOnlyModelList(message.result)) {
+      delete message.result;
+      message.error = { code: -32000, message: MODEL_LIST_FALLBACK_ERROR };
+      modelListChanged = true;
     }
   }
   getSessionInstructions().processStdoutMessage(message);
@@ -654,7 +685,7 @@ function processBridgeOutputLine(line: string): string[] {
       notifyThreadLifecycle("onSessionEnded", params.threadId);
     }
   }
-  const responseLine = profileChanged || modesChanged || descriptionsChanged || compactionChanged || tasksChanged || streamChanged
+  const responseLine = profileChanged || modelListChanged || modesChanged || descriptionsChanged || compactionChanged || tasksChanged || streamChanged
     ? JSON.stringify(message)
     : line;
   return teardownDeltaLines.length > 0 ? [...teardownDeltaLines, responseLine] : [responseLine];
@@ -697,6 +728,7 @@ const hostThreadState: ThreadLifecycle = {
     pendingPolicyRequestsByThread.clear();
     pendingPolicyThreadByRequestId.clear();
     pendingThreadTeardowns.clear();
+    pendingModelListRequestIds.clear();
     unscopedSandboxEscapeIds.clear();
   },
 };
@@ -884,6 +916,7 @@ export const experimental_providerBridge = {
     if (profileError) return writeRequestError(profileError);
 
     let stagedPendingPolicy = false;
+    let trackedModelList = false;
     try {
       // Phase 2: pure enrichment against accepted thread state (never mutating live maps).
       const defaults = applyAntigravityDefaults(line, parsed);
@@ -936,9 +969,14 @@ export const experimental_providerBridge = {
         write(`${JSON.stringify({ jsonrpc: "2.0", method: "thread/delta", params: { threadId, deltas: closeDeltas } })}\n`);
       }
       warnIfNativeAutoUnavailable(enriched);
+      if (method === "model/list" && hasRequestId) {
+        pendingModelListRequestIds.add(id);
+        trackedModelList = true;
+      }
       experimental_acpProviderBridge.handleLine(outboundLine);
     } catch (error) {
       if (stagedPendingPolicy && hasRequestId) discardPendingPolicyRequest(id);
+      if (trackedModelList && hasRequestId) pendingModelListRequestIds.delete(id);
       if (!hasRequestId) throw error;
       profile.rollbackPending(id);
       sessionInstructions?.rollbackPending(id, proxyStateDir);
