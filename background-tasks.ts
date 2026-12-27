@@ -12,12 +12,14 @@ export { normalizeFileUri };
 
 export interface RecordedToolEvent {
   toolCallId: string;
+  name?: string;
   title?: string;
   kind?: string;
   status?: string;
   rawInput?: Record<string, unknown>;
   rawOutput?: unknown;
   content?: unknown;
+  _meta?: unknown;
 }
 export interface BackgroundTask {
   taskId: string;
@@ -87,12 +89,14 @@ const first = (...values: unknown[]): string => values.find(v => typeof v === 's
 function mergeToolEvent(previous: RecordedToolEvent | undefined, event: RecordedToolEvent): RecordedToolEvent {
   return {
     ...previous, ...event,
+    name: event.name ?? previous?.name,
     title: event.title ?? previous?.title,
     kind: event.kind ?? previous?.kind,
     status: event.status ?? previous?.status,
     rawInput: previous?.rawInput && event.rawInput ? { ...previous.rawInput, ...event.rawInput } : event.rawInput ?? previous?.rawInput,
     rawOutput: event.rawOutput ?? previous?.rawOutput,
     content: event.content ?? previous?.content,
+    _meta: event._meta ?? previous?._meta,
   };
 }
 
@@ -470,17 +474,14 @@ export function createBackgroundTaskTracker(options: {
     // A failed run_command event with empty/whitespace output is the exact signature of the
     // "silent give-up" turn: record it even though no background task is registered for it.
     if (event.status === 'failed') {
-      const inferred = inferAntigravityToolName(event);
-      const name = inferred ?? [event.title, event.kind].find(v => typeof v === 'string' && v.trim()) ?? '';
-      if (name === 'run_command' && !extractToolOutputText(event).trim()) {
+      if (inferAntigravityToolName(event) === 'run_command' && !extractToolOutputText(event).trim()) {
         silentState(thread).emptyFailedCommand = true;
       }
     }
     if (event.status !== 'completed') return [];
     const input = event.rawInput ?? {};
     const inferred = inferAntigravityToolName(event);
-    const name = (inferred && /^(run_command|schedule|invoke_subagent|manage_task|manage_subagents)$/.test(inferred) ? inferred : undefined)
-      ?? [event.title, event.kind].find(v => /^(run_command|schedule|invoke_subagent|manage_task|manage_subagents)$/.test(v ?? '')) ?? '';
+    const name = inferred && /^(run_command|schedule|invoke_subagent|manage_task|manage_subagents)$/.test(inferred) ? inferred : '';
     const command = name === 'run_command' || name === 'schedule';
     const text = command ? commandOutputText(event) : extractToolOutputText(event);
     const action = String(input.Action ?? '').toLowerCase();
@@ -543,8 +544,7 @@ export function createBackgroundTaskTracker(options: {
    * turn boundary. Track such a call as a background task that the late result settles.
    */
   function registerOrphanCommand(thread: string, event: RecordedToolEvent): BackgroundTaskDelta[] {
-    const name = inferAntigravityToolName(event) ?? [event.title, event.kind].find(v => v === 'run_command');
-    if (name !== 'run_command') return [];
+    if (inferAntigravityToolName(event) !== 'run_command') return [];
     const input = event.rawInput ?? {};
     return registerTask(thread, {
       taskId: event.toolCallId, taskType: 'local_bash', parentToolCallId: event.toolCallId,
@@ -655,10 +655,12 @@ export function createBackgroundTaskTracker(options: {
           // Drop large tool output/content once processed while keeping compact input metadata for late updates.
           tools.set(id, {
             toolCallId: merged.toolCallId,
+            ...(merged.name !== undefined ? { name: merged.name } : {}),
             ...(merged.title !== undefined ? { title: merged.title } : {}),
             ...(merged.kind !== undefined ? { kind: merged.kind } : {}),
             ...(merged.status !== undefined ? { status: merged.status } : {}),
             ...(merged.rawInput !== undefined ? { rawInput: merged.rawInput } : {}),
+            ...(merged._meta !== undefined ? { _meta: merged._meta } : {}),
           });
         }
       }

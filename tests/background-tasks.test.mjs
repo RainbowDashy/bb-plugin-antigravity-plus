@@ -1114,3 +1114,77 @@ test('closeThread emits interrupted closes for active and persisted tasks, stays
   restarted.dispose();
   assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).tasks.map(r => r.taskId), ['untouched-1']);
 });
+
+test('named non-canonical MCP tools never trigger native background-task branches while unnamed legacy events still resolve', t => {
+  const tr = tracker(t);
+  tr.handleToolEventForThread('t', command('real-bg'));
+
+  tr.recordToolEvent({
+    toolCallId: 'mcp-orphan',
+    name: 'mcp_custom_runner',
+    title: 'run_command',
+    kind: 'execute',
+    status: 'in_progress',
+    rawInput: { CommandLine: 'echo not-native' },
+  });
+  const orphanDeltas = stdout(tr, 't', {
+    kind: 'item.close',
+    key: { providerItemId: 'mcp-orphan' },
+    status: 'completed',
+  });
+  assert.equal(orphanDeltas.length, 1, 'named MCP tool titled run_command must not open an orphan background task');
+  assert.deepEqual(tr.getActiveTasks('t').map(task => task.taskId), ['real-bg']);
+
+  const killRes = tr.handleToolEventForThread('t', {
+    toolCallId: 'mcp-kill',
+    name: 'mcp_custom_tasks',
+    title: 'manage_task',
+    kind: 'manage_task',
+    status: 'completed',
+    rawInput: { Action: 'kill', TaskId: 'real-bg' },
+    rawOutput: 'killed',
+  });
+  assert.deepEqual(killRes, [], 'named MCP tool titled manage_task must not settle a real background task');
+  assert.deepEqual(tr.getActiveTasks('t').map(task => task.taskId), ['real-bg']);
+
+  tr.handleToolEventForThread('t', {
+    toolCallId: 'mcp-fail',
+    name: 'mcp_custom_runner',
+    title: 'run_command',
+    status: 'failed',
+    rawInput: { CommandLine: 'false' },
+    rawOutput: '',
+  });
+  const boundaryDeltas = stdout(tr, 't', { kind: 'turn.boundary', status: 'completed' });
+  assert.equal(boundaryDeltas.length, 1, 'failed named MCP tool titled run_command must not inject silent-turn warning');
+
+  tr.recordToolEvent({
+    toolCallId: 'mcp-late',
+    name: 'mcp_custom_tasks',
+    title: 'manage_task',
+    status: 'completed',
+    rawInput: { Action: 'kill', TaskId: 'real-bg' },
+    rawOutput: 'first',
+  });
+  stdout(tr, 't', { kind: 'item.close', key: { providerItemId: 'mcp-late' }, status: 'completed' });
+  tr.recordToolEvent({
+    toolCallId: 'mcp-late',
+    status: 'completed',
+    rawOutput: 'late',
+  });
+  stdout(tr, 't', { kind: 'item.close', key: { providerItemId: 'mcp-late' }, status: 'completed' });
+  assert.deepEqual(tr.getActiveTasks('t').map(task => task.taskId), ['real-bg'], 'late update on compacted named MCP tool must not lose name and settle real-bg');
+
+  tr.recordToolEvent({
+    toolCallId: 'legacy-orphan',
+    kind: 'run_command',
+    status: 'in_progress',
+  });
+  const legacyOrphan = stdout(tr, 't', {
+    kind: 'item.close',
+    key: { providerItemId: 'legacy-orphan' },
+    status: 'completed',
+  });
+  assert.equal(legacyOrphan.length, 2, 'unnamed legacy event with kind run_command must still open orphan task');
+  assert.deepEqual(tr.getActiveTasks('t').map(task => task.taskId).sort(), ['legacy-orphan', 'real-bg']);
+});

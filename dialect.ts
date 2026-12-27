@@ -459,6 +459,12 @@ export function inferAntigravityToolName(event: { name?: string; title?: string;
     }
   }
 
+  // Check event.kind for legacy unnamed events that passed a canonical tool name as kind.
+  if (typeof event.kind === "string") {
+    const kindName = normalizeToolCandidate(event.kind);
+    if (kindName) return kindName;
+  }
+
   // 2. Structural inference from event.rawInput
   const rawInput = event.rawInput as Record<string, unknown> | undefined;
   if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
