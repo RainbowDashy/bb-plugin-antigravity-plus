@@ -125,7 +125,15 @@ resumes, forks, changes accounts, or shuts down.
   pinning `turn/steer`, and degrading safely when unproxied or unstageable), workspace directory sync via
   `agy-fork.ts` (`syncAgyConversationWorkspace` updates `trajectory_metadata_blob`
   before `session/resume`, `session/load`, and fallback `session/fork` when a
-  thread moves directories), guarded ephemeral `model/list` discovery cleanup
+  thread moves directories), project assignment (`openAgyProject` in
+  `agy-projects.ts` finds or creates the Antigravity project of the thread's BB project
+  folder, which `server.ts` contributes as `BB_ANTIGRAVITY_PROJECT_DIR`, and
+  `assignAgyConversationProject` stores it in the conversation. In a matched or created
+  project, new and natively forked sessions are closed and resumed before the reply,
+  because an `agy` worker reads the project only when it loads a conversation and
+  `--process-per-session` starts a new worker for the resume. A restore that cannot look
+  up or store that project refuses the fresh `session/new` BB would send next. Without a
+  project, a restore stores `default-cli-project` and only logs a failure), guarded ephemeral `model/list` discovery cleanup
   (`cli.ts` passes `--ephemeral-discovery` strictly on `model/list` ACP
   launches; the proxy advertises `sessionCapabilities.delete`, answers
   `session/delete` by sending `session/close` and calling
@@ -139,6 +147,9 @@ resumes, forks, changes accounts, or shuts down.
   quota, transient 5xx, structured 4xx/501, and executor errors (`failed to
   construct executor:` and `agent executor error:`) and notifies the coordinator
   of `"healthy"` vs `"executor-error"` turn outcomes through `host.ts`.
+- `agy-projects.ts` owns everything that depends on how `agy` stores projects: the
+  files in `<geminiDir>/config/projects` and the project field of
+  `trajectory_metadata_blob`. `acp-proxy.ts` uses it only through `AgyProjects`.
 - `agy-plugins.ts` owns the `agy` plugin layout (manifest locations, `skills` entries,
   `config.json` enablement, and `.git`/`.jj` repository-root discovery) and answers `resolveNativeRoots` through `host.ts`. Keep
   the native roots contract out of `swarm-contract.ts`: `app.tsx` bundles it for the

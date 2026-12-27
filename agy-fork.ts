@@ -199,7 +199,7 @@ export function forkAgyConversation(
   return newId;
 }
 
-interface ProtoField {
+export interface ProtoField {
   readonly fieldNumber: number;
   readonly wireType: 0 | 1 | 2 | 5;
   readonly value: Uint8Array;
@@ -245,7 +245,7 @@ function encodeProtoVarint(value: number): Uint8Array {
   return Uint8Array.from(bytes);
 }
 
-function encodeProtoLengthDelimited(fieldNumber: number, payload: Uint8Array): Uint8Array {
+export function encodeProtoLengthDelimited(fieldNumber: number, payload: Uint8Array): Uint8Array {
   return Buffer.concat([
     encodeProtoVarint(fieldNumber * 8 + 2),
     encodeProtoVarint(payload.length),
@@ -253,7 +253,7 @@ function encodeProtoLengthDelimited(fieldNumber: number, payload: Uint8Array): U
   ]);
 }
 
-function decodeProtoFields(buf: Uint8Array): ProtoField[] | null {
+export function decodeProtoFields(buf: Uint8Array): ProtoField[] | null {
   const fields: ProtoField[] = [];
   let pos = 0;
   while (pos < buf.length) {
@@ -295,7 +295,7 @@ function decodeProtoFields(buf: Uint8Array): ProtoField[] | null {
   return fields;
 }
 
-function bytesToUtf8(bytes: Uint8Array): string {
+export function bytesToUtf8(bytes: Uint8Array): string {
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
 }
 
@@ -324,7 +324,7 @@ function isAbsoluteForPlatform(value: string, platform: NodeJS.Platform): boolea
   return posix.isAbsolute(value);
 }
 
-function fileUriToPath(uri: string, platform: NodeJS.Platform): string | null {
+export function fileUriToPath(uri: string, platform: NodeJS.Platform): string | null {
   if (!/^file:\/\//i.test(uri)) return null;
   try {
     return fileURLToPath(uri, { windows: platform === "win32" });
@@ -333,7 +333,7 @@ function fileUriToPath(uri: string, platform: NodeJS.Platform): string | null {
   }
 }
 
-function normalizePathKey(path: string, platform: NodeJS.Platform): string {
+export function normalizePathKey(path: string, platform: NodeJS.Platform): string {
   const resolved = pathOpsFor(platform).resolve(path);
   return platform === "win32" ? resolved.toLowerCase() : resolved;
 }
@@ -370,7 +370,7 @@ function setsOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return false;
 }
 
-function defaultRealpath(path: string): string | null {
+export function defaultRealpath(path: string): string | null {
   try {
     return realpathSync(path);
   } catch {
@@ -476,6 +476,50 @@ export function rewriteTrajectoryMetadataWorkspace(
   return Buffer.concat(chunks);
 }
 
+export function updateTrajectoryMetadata(
+  appDataDir: string,
+  sessionId: string,
+  Database: SqliteDatabaseClass,
+  rewrite: (blob: Uint8Array) => Uint8Array | null,
+): "updated" | "unchanged" | "empty" | "missing" {
+  if (!UUID_PATTERN.test(sessionId)) return "missing";
+  const dbPath = join(appDataDir, "conversations", `${sessionId}.db`);
+  try {
+    if (!lstatSync(dbPath).isFile()) return "missing";
+  } catch {
+    return "missing";
+  }
+  const db = new Database(dbPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 500");
+    const hasTable = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob'")
+      .all();
+    if (hasTable.length === 0) return "empty";
+    const read = (): unknown => db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").all()[0]?.data;
+    const initial = read();
+    if (!(initial instanceof Uint8Array)) return "empty";
+    if (rewrite(initial) === null) return "unchanged";
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = read();
+      const updated = current instanceof Uint8Array ? rewrite(current) : null;
+      if (updated === null) {
+        db.exec("ROLLBACK");
+        return current instanceof Uint8Array ? "unchanged" : "empty";
+      }
+      db.prepare("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'").run(updated);
+      db.exec("COMMIT");
+      return "updated";
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw error;
+    }
+  } finally {
+    try { db.close(); } catch {}
+  }
+}
+
 /**
  * Updates the persisted primary workspace directory in `<appDataDir>/conversations/<sessionId>.db`
  * before `agy` opens the session via `session/resume` or `session/load`.
@@ -492,59 +536,24 @@ export function syncAgyConversationWorkspace(
   Database: SqliteDatabaseClass,
   log: (message: string) => void = () => {},
 ): boolean {
-  if (!UUID_PATTERN.test(sessionId)) return false;
   if (!cwd || !isAbsoluteForPlatform(cwd, process.platform)) return false;
   try {
     if (!statSync(cwd).isDirectory()) return false;
   } catch {
     return false;
   }
-  const dbPath = join(appDataDir, "conversations", `${sessionId}.db`);
   try {
-    if (!lstatSync(dbPath).isFile()) return false;
-  } catch {
-    return false;
-  }
-  let db: SqliteDatabase | undefined;
-  try {
-    db = new Database(dbPath);
-    db.exec("PRAGMA busy_timeout = 500");
-    const hasTable = db
-      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob'")
-      .all();
-    if (hasTable.length === 0) return false;
-    const initialRow = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").all()[0];
-    if (!(initialRow?.data instanceof Uint8Array)) return false;
-    if (rewriteTrajectoryMetadataWorkspace(initialRow.data, cwd) === null) return false;
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const currentRow = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").all()[0];
-      const updated = currentRow?.data instanceof Uint8Array
-        ? rewriteTrajectoryMetadataWorkspace(currentRow.data, cwd)
-        : null;
-      if (updated === null) {
-        db.exec("ROLLBACK");
-        return false;
-      }
-      db.prepare("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'").run(updated);
-      db.exec("COMMIT");
-      return true;
-    } catch (error) {
-      try { db.exec("ROLLBACK"); } catch { /* Best effort. */ }
-      throw error;
-    }
+    return updateTrajectoryMetadata(appDataDir, sessionId, Database, blob => rewriteTrajectoryMetadataWorkspace(blob, cwd)) === "updated";
   } catch (error) {
     log(`could not sync workspace directory for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
     return false;
-  } finally {
-    try { db?.close(); } catch { /* Best effort. */ }
   }
 }
 
 const MAX_EMPTY_BRAIN_DEPTH = 4;
 const MAX_EMPTY_BRAIN_DIRS = 32;
 
-function isEnoent(error: unknown): boolean {
+export function isEnoent(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
