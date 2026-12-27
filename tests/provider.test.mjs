@@ -238,3 +238,115 @@ test('getSwarmScreenshot blocks non-antigravity-plus threads and forwards valid 
     },
   ]);
 });
+
+test('getSwarmBoard rejects on transient lookup or host failures while preserving empty snapshots for confirmed absence and structured screenshot errors', async () => {
+  let handlers;
+  let threadMode = 'ok';
+  let envMode = 'ok';
+  let eventsMode = 'ok';
+  let hostMode = 'ok';
+  await plugin({
+    settings: { define() { return {}; } },
+    providers: { register() {} },
+    hosts: {
+      experimental_client() {
+        return {
+          async call(_method, params) {
+            if (hostMode === 'fail') throw new Error('host disconnected');
+            return swarmBoardSnapshotSchema.parse(emptySwarmBoardSnapshot(params.providerThreadId));
+          },
+        };
+      },
+    },
+    rpc: {
+      register(_contract, registered) {
+        if (registered.getSwarmBoard) handlers = registered;
+      },
+      experimental_invalidate() {},
+    },
+    events: { on() {} },
+    sdk: {
+      threads: {
+        async get({ threadId }) {
+          if (threadMode === 'fail') throw new Error('server timeout');
+          if (threadMode === 'not_found') throw Object.assign(new Error('not found'), { status: 404, code: 'thread_not_found' });
+          if (threadMode === 'other_provider') return { thread: { id: threadId, providerId: 'claude-code' }, environment: { hostId: 'h1' } };
+          if (threadMode === 'need_env') return { thread: { id: threadId, providerId: 'antigravity-plus', environmentId: 'env-1' } };
+          return { thread: { id: threadId, providerId: 'antigravity-plus' }, environment: { hostId: 'h1' } };
+        },
+        events: {
+          async list() {
+            if (eventsMode === 'fail') throw new Error('events unavailable');
+            if (eventsMode === 'empty') return [];
+            return [{ data: { providerThreadId: '1665e07b-1a7f-4ab3-a2df-52beefe0097f' } }];
+          },
+        },
+      },
+      environments: {
+        async get() {
+          if (envMode === 'fail') throw new Error('env lookup failed');
+          if (envMode === 'not_found') throw Object.assign(new Error('missing env'), { status: 404, code: 'environment_not_found' });
+          return { environment: { hostId: 'h1' } };
+        },
+      },
+    },
+  });
+
+  const context = { experimental_signal: new AbortController().signal };
+
+  threadMode = 'fail';
+  await assert.rejects(
+    () => handlers.getSwarmBoard({ threadId: 'thr_err_thread' }, context),
+    /server timeout/,
+    'transient threads.get error must reject instead of returning an absent board',
+  );
+  const shotOnThreadErr = await handlers.getSwarmScreenshot({ threadId: 'thr_err_thread', screenshotId: '1:0' }, context);
+  assert.deepEqual(shotOnThreadErr, { found: false, dataUrl: null, error: 'Failed to load screenshot' });
+
+  threadMode = 'need_env';
+  envMode = 'fail';
+  await assert.rejects(
+    () => handlers.getSwarmBoard({ threadId: 'thr_err_env' }, context),
+    /env lookup failed/,
+    'transient environments.get error must reject instead of returning an absent board',
+  );
+
+  threadMode = 'ok';
+  envMode = 'ok';
+  eventsMode = 'fail';
+  await assert.rejects(
+    () => handlers.getSwarmBoard({ threadId: 'thr_err_events' }, context),
+    /events unavailable/,
+    'transient events.list error must reject instead of returning an absent board',
+  );
+
+  eventsMode = 'ok';
+  hostMode = 'fail';
+  await assert.rejects(
+    () => handlers.getSwarmBoard({ threadId: 'thr_err_host' }, context),
+    /host disconnected/,
+    'host readSwarmBoard error must reject instead of returning an empty snapshot',
+  );
+  const shotOnHostErr = await handlers.getSwarmScreenshot({ threadId: 'thr_err_host', screenshotId: '1:0' }, context);
+  assert.deepEqual(shotOnHostErr, { found: false, dataUrl: null, error: 'Failed to load screenshot' });
+
+  hostMode = 'ok';
+  threadMode = 'not_found';
+  assert.equal((await handlers.getSwarmBoard({ threadId: 'thr_404' }, context)).exists, false, '404 thread returns absent snapshot');
+  assert.deepEqual(
+    await handlers.getSwarmScreenshot({ threadId: 'thr_404', screenshotId: '1:0' }, context),
+    { found: false, dataUrl: null, error: 'Swarm thread not found' },
+  );
+
+  threadMode = 'other_provider';
+  assert.equal((await handlers.getSwarmBoard({ threadId: 'thr_claude' }, context)).exists, false, 'non-antigravity thread returns absent snapshot');
+
+  threadMode = 'need_env';
+  envMode = 'not_found';
+  assert.equal((await handlers.getSwarmBoard({ threadId: 'thr_no_env' }, context)).exists, false, '404 environment returns absent snapshot');
+
+  threadMode = 'ok';
+  envMode = 'ok';
+  eventsMode = 'empty';
+  assert.equal((await handlers.getSwarmBoard({ threadId: 'thr_no_id' }, context)).exists, false, 'thread with no identity event yet returns absent snapshot');
+});

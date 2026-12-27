@@ -62,6 +62,14 @@ export default async function antigravity(bb: BbPluginApi) {
       threadIdentityCache.delete(threadId);
     }
 
+    function isNotFoundLookupError(error: unknown): boolean {
+      if (!error || typeof error !== "object") return false;
+      const candidate = error as { status?: unknown; code?: unknown };
+      if (candidate.status === 404) return true;
+      return typeof candidate.code === "string" &&
+        (candidate.code === "not_found" || candidate.code.endsWith("_not_found"));
+    }
+
     async function resolveThreadTarget(
       threadId: string,
       signal: AbortSignal,
@@ -76,8 +84,9 @@ export default async function antigravity(bb: BbPluginApi) {
       let detail: any;
       try {
         detail = await bb.sdk.threads.get({ threadId, include: "environment", signal });
-      } catch {
-        return null;
+      } catch (error) {
+        if (isNotFoundLookupError(error)) return null;
+        throw error;
       }
 
       const thread = detail?.thread ?? detail;
@@ -100,8 +109,9 @@ export default async function antigravity(bb: BbPluginApi) {
           if (typeof envObj?.hostId === "string" && envObj.hostId.length > 0) {
             hostId = envObj.hostId;
           }
-        } catch {
-          return null;
+        } catch (error) {
+          if (isNotFoundLookupError(error)) return null;
+          throw error;
         }
       }
 
@@ -120,8 +130,9 @@ export default async function antigravity(bb: BbPluginApi) {
         if (typeof first?.data?.providerThreadId === "string" && first.data.providerThreadId.length > 0) {
           providerThreadId = first.data.providerThreadId;
         }
-      } catch {
-        return null;
+      } catch (error) {
+        if (isNotFoundLookupError(error)) return null;
+        throw error;
       }
 
       if (!providerThreadId) return null;
@@ -144,11 +155,19 @@ export default async function antigravity(bb: BbPluginApi) {
           bb.log?.debug?.(
             `readSwarmBoard failed for ${threadId}: ${error instanceof Error ? error.message : String(error)}`,
           );
-          return emptySwarmBoardSnapshot(target.providerThreadId);
+          throw error;
         }
       },
       async getSwarmScreenshot({ threadId, screenshotId }, context) {
-        const target = await resolveThreadTarget(threadId, context.experimental_signal);
+        let target: CachedThreadTarget | null;
+        try {
+          target = await resolveThreadTarget(threadId, context.experimental_signal);
+        } catch (error) {
+          bb.log?.debug?.(
+            `resolveThreadTarget failed for ${threadId} (${screenshotId}): ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return { found: false, dataUrl: null, error: "Failed to load screenshot" };
+        }
         if (!target) {
           return { found: false, dataUrl: null, error: "Swarm thread not found" };
         }
