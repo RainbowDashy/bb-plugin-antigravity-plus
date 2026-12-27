@@ -579,6 +579,7 @@ for (const pureMod of ["quota-limit.ts", "subagents.ts"]) {
 // Type-safety boundary fitness check (AGENTS.md): keep SDK-typed dialect, coexistence,
 // transcript tracker, policy, quota, primitive, and Swarm board modules free of unchecked `as any` casts.
 for (const typedMod of [
+  "agy-projects.ts",
   "auth-state.ts",
   "auth-reload.ts",
   "dialect.ts",

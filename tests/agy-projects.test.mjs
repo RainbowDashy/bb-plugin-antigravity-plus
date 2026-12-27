@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { assignAgyConversationProject, openAgyProject } from '../agy-projects.ts';
+import { assignAgyConversationProject, findAgyProject } from '../agy-projects.ts';
 
 const SOURCE = '11111111-2222-4333-8444-555555555555';
 const OTHER = '99999999-8888-4777-8666-555555555555';
@@ -33,45 +33,41 @@ function projectStore(t) {
   return { root, gemini, projects, folder, save };
 }
 
-test('openAgyProject uses the project that lists the folder and creates one for any other folder', t => {
+test('findAgyProject matches existing projects by exact folder or gitFolder and never creates project files', t => {
   const { gemini, projects, folder, save } = projectStore(t);
   const outer = folder('outer');
   const inner = folder('outer/inner app');
-  save('project-outer', { folderUri: pathToFileURL(outer).href });
-  assert.equal(openAgyProject(gemini, outer), 'project-outer');
+  assert.equal(findAgyProject(gemini, outer), undefined);
+  assert.equal(existsSync(projects), false, 'must not create config/projects when none exists');
 
-  const id = openAgyProject(gemini, inner);
-  assert.deepEqual(JSON.parse(readFileSync(join(projects, `${id}.json`), 'utf8')), {
-    id, name: 'inner app', projectResources: { resources: [{ folderUri: pathToFileURL(inner).href }] },
-  });
-  assert.equal(openAgyProject(gemini, inner), id);
-  assert.equal(readdirSync(projects).length, 2);
+  save('project-outer', { folderUri: pathToFileURL(outer).href });
+  assert.equal(findAgyProject(gemini, outer), 'project-outer');
+  assert.equal(findAgyProject(gemini, inner), undefined, 'nested folder must not match parent project or create a new project');
+  assert.deepEqual(readdirSync(projects), ['project-outer.json']);
 
   save('project-git', { gitFolder: { folderUri: pathToFileURL(folder('git')).href } });
-  assert.equal(openAgyProject(gemini, folder('git')), 'project-git');
+  assert.equal(findAgyProject(gemini, folder('git')), 'project-git');
 });
 
-test('openAgyProject creates nothing for a missing folder, next to an unreadable project, or after the user moved the project', t => {
+test('findAgyProject logs unreadable project files without creating files and still matches readable projects', t => {
   const { root, gemini, projects, folder, save } = projectStore(t);
-  assert.equal(openAgyProject(gemini, join(root, 'missing')), undefined);
+  assert.equal(findAgyProject(gemini, join(root, 'missing')), undefined);
 
   const app = folder('app');
-  const id = openAgyProject(gemini, app);
-  save(id, { folderUri: pathToFileURL(folder('elsewhere')).href });
-  assert.equal(openAgyProject(gemini, app), undefined);
-
+  save('project-app', { folderUri: pathToFileURL(app).href });
   writeFileSync(join(projects, 'broken.json'), '{');
   const logs = [];
-  assert.equal(openAgyProject(gemini, folder('other'), line => logs.push(line)), undefined);
+  assert.equal(findAgyProject(gemini, app, line => logs.push(line)), 'project-app');
   assert.match(logs.join('\n'), /broken\.json/);
-  assert.deepEqual(readdirSync(projects).sort(), [`${id}.json`, 'broken.json'].sort());
+  assert.equal(findAgyProject(gemini, folder('other'), line => logs.push(line)), undefined);
+  assert.deepEqual(readdirSync(projects).sort(), ['broken.json', 'project-app.json']);
 });
 
-test('openAgyProject compares real paths', { skip: process.platform === 'win32' }, t => {
+test('findAgyProject compares real paths', { skip: process.platform === 'win32' }, t => {
   const { root, gemini, folder, save } = projectStore(t);
   save('project-app', { folderUri: pathToFileURL(folder('app')).href });
   symlinkSync(join(root, 'app'), join(root, 'alias'));
-  assert.equal(openAgyProject(gemini, join(root, 'alias')), 'project-app');
+  assert.equal(findAgyProject(gemini, join(root, 'alias')), 'project-app');
 });
 
 test('assignAgyConversationProject replaces only the project, stores the default project without one, and reports metadata it cannot update', t => {

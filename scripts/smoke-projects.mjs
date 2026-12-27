@@ -2,10 +2,10 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AGY_ACP_PROXY_FLAG } from '../acp-proxy.ts';
 import { BB_ANTIGRAVITY_PROJECT_DIR_ENV } from '../agy-projects.ts';
 
@@ -106,11 +106,16 @@ export async function checkProjectRules(command) {
       await request('session/prompt', { sessionId, prompt });
       assert.equal(permissions.length, 1, 'agy did not ask for a command without a rule.');
     });
-    const file = readdirSync(projects).map(name => join(projects, name))
-      .find(path => JSON.parse(readFileSync(path, 'utf8')).name === 'repo');
-    assert.ok(file, 'The proxy did not create a project for the folder.');
-    const project = JSON.parse(readFileSync(file, 'utf8'));
-    writeFileSync(file, JSON.stringify({ ...project, permissionGrants: { permissionGrants: { deny: [`command(${COMMAND})`] } } }));
+    const created = existsSync(projects) ? readdirSync(projects).filter(name => name !== 'default-cli-project.json') : [];
+    assert.deepEqual(created, [], 'The proxy must not auto-create Antigravity project files.');
+    mkdirSync(projects, { recursive: true });
+    const projectId = '11111111-2222-4333-8444-555555555555';
+    writeFileSync(join(projects, `${projectId}.json`), JSON.stringify({
+      id: projectId,
+      name: 'repo',
+      projectResources: { resources: [{ folderUri: pathToFileURL(folder).href }] },
+      permissionGrants: { permissionGrants: { deny: [`command(${COMMAND})`] } },
+    }, null, 2));
     for (const method of ['session/resume', 'session/new']) {
       results.length = 0;
       await withProxy(command, options, async ({ request, permissions }) => {
@@ -121,7 +126,7 @@ export async function checkProjectRules(command) {
       });
     }
     assert.equal(existsSync(join(folder, 'smoke-ran')), false, 'agy ran a command that the project denies.');
-    console.log('Project creation and project deny rule passed.');
+    console.log('Existing project lookup and project deny rule passed.');
   } finally {
     model.closeAllConnections();
     model.close();

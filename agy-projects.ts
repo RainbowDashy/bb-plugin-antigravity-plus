@@ -1,7 +1,5 @@
-import { createHash } from "node:crypto";
-import { readdirSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
 import {
   bytesToUtf8,
   decodeProtoFields,
@@ -14,7 +12,7 @@ import {
   type ProtoField,
   type SqliteDatabaseClass,
 } from "./agy-fork.ts";
-import { atomicWriteFile, readBoundedRegularFile } from "./runtime-primitives.ts";
+import { readBoundedRegularFile } from "./runtime-primitives.ts";
 
 export const BB_ANTIGRAVITY_PROJECT_DIR_ENV = "BB_ANTIGRAVITY_PROJECT_DIR";
 export const BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV = "BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED";
@@ -38,7 +36,7 @@ export function createAgyProjects({ geminiDir, appDataDir, Database, log, env = 
   return {
     find() {
       if (lookupFailed) throw new Error("BB could not look up the folder of this thread's project, so its Antigravity permission rules are unknown. Send the message again.");
-      return directory ? openAgyProject(geminiDir, directory, log) : undefined;
+      return directory ? findAgyProject(geminiDir, directory, log) : undefined;
     },
     assign: (sessionId, projectId) => assignAgyConversationProject(appDataDir, sessionId, projectId, Database),
   };
@@ -82,22 +80,37 @@ function canonicalPath(path: string): string {
   return normalizePathKey(defaultRealpath(path) ?? path, process.platform);
 }
 
-function projectFolders(project: any): string[] {
-  const resources = project?.projectResources?.resources;
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function projectFolders(project: unknown): string[] {
+  const projectResources = asRecord(asRecord(project)?.projectResources);
+  const resources = projectResources?.resources;
   if (!Array.isArray(resources)) return [];
-  return resources
-    .map(resource => resource?.folderUri ?? resource?.gitFolder?.folderUri)
-    .filter(uri => typeof uri === "string")
-    .map(uri => fileUriToPath(uri, process.platform))
-    .filter(path => path !== null);
+  const folders: string[] = [];
+  for (const item of resources) {
+    const resource = asRecord(item);
+    const gitFolder = asRecord(resource?.gitFolder);
+    const uri = typeof resource?.folderUri === "string"
+      ? resource.folderUri
+      : typeof gitFolder?.folderUri === "string"
+        ? gitFolder.folderUri
+        : null;
+    if (!uri) continue;
+    const path = fileUriToPath(uri, process.platform);
+    if (path !== null) folders.push(path);
+  }
+  return folders;
 }
 
 /**
- * Returns the Antigravity project that lists `directory` as one of its folders and creates it when
- * there is none, in the format of `agy --new-project`. Returns `undefined` when a project file is
- * unreadable, because it may already list the folder, or when the project cannot be written.
+ * Returns the id of an existing Antigravity project under `<geminiDir>/config/projects/` that lists
+ * `directory` as one of its folders, or `undefined` if none matches. Strictly read-only: never
+ * creates or edits project files, so users who only use `default-cli-project` keep their existing
+ * default rules and pay no session reopen round trip.
  */
-export function openAgyProject(
+export function findAgyProject(
   geminiDir: string,
   directory: string,
   log: (message: string) => void = () => {},
@@ -110,37 +123,20 @@ export function openAgyProject(
   } catch (error) {
     if (!isEnoent(error)) {
       log(`could not list Antigravity projects: ${error instanceof Error ? error.message : String(error)}`);
-      return undefined;
     }
+    return undefined;
   }
-  let unreadable = false;
   for (const name of names) {
     try {
       const read = readBoundedRegularFile(join(projectsDir, name), MAX_PROJECT_BYTES, { followSymlinks: true });
       if (!read.ok) throw new Error(read.reason);
-      const project = JSON.parse(read.content);
-      if (typeof project?.id !== "string" || project.id.length === 0) continue;
-      if (projectFolders(project).some(folder => canonicalPath(folder) === target)) return project.id;
+      const project: unknown = JSON.parse(read.content);
+      const id = asRecord(project)?.id;
+      if (typeof id !== "string" || id.length === 0) continue;
+      if (projectFolders(project).some(folder => canonicalPath(folder) === target)) return id;
     } catch (error) {
-      unreadable = true;
       log(`could not read Antigravity project ${name}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  if (unreadable) return undefined;
-  // Threads that start at the same time derive the same id and write the same file.
-  const id = createHash("sha256").update(target).digest("hex").replace(/^(.{8})(.{4}).(.{3}).(.{3})(.{12}).*$/, "$1-$2-8$3-8$4-$5");
-  const name = `${id}.json`;
-  if (names.includes(name)) return undefined;
-  try {
-    if (!statSync(directory).isDirectory()) return undefined;
-    atomicWriteFile(join(projectsDir, name), `${JSON.stringify({
-      id,
-      name: basename(directory) || directory,
-      projectResources: { resources: [{ folderUri: pathToFileURL(directory).href }] },
-    }, null, 2)}\n`);
-    return id;
-  } catch (error) {
-    log(`could not create an Antigravity project for ${directory}: ${error instanceof Error ? error.message : String(error)}`);
-    return undefined;
-  }
+  return undefined;
 }

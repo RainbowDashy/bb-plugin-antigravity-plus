@@ -14,6 +14,7 @@ export { builtinProviderRpcContract, swarmRpcContract };
 
 const PROVIDER_ID = "antigravity-plus";
 const MAX_THREAD_IDENTITY_CACHE = 256;
+const MAX_PROJECT_DIR_CACHE = 256;
 const AUTH_STAMP_RPC_TIMEOUT_MS = 1_500;
 
 const launchSpec = {
@@ -28,19 +29,37 @@ interface CachedThreadTarget {
   hostId: string;
 }
 
-async function projectDirEnv(bb: BbPluginApi, { projectId, hostId }: ProviderEnvContext): Promise<ProviderEnvEntry[]> {
+function formatProjectDirEntry(path: string | null): ProviderEnvEntry[] {
+  return path === null ? [] : [{
+    name: BB_ANTIGRAVITY_PROJECT_DIR_ENV,
+    value: path,
+    reason: "Apply the permission rules of the Antigravity project with the folder of this BB project",
+    recordValue: true,
+  }];
+}
+
+async function projectDirEnv(
+  bb: BbPluginApi,
+  { projectId, hostId }: ProviderEnvContext,
+  cache: BoundedMap<string, string | null>,
+): Promise<ProviderEnvEntry[]> {
   if (projectId === null) return [];
+  const cacheKey = `${projectId}\0${hostId}`;
   try {
     const { sources } = await bb.sdk.projects.get({ projectId });
     const onHost = sources.filter(source => source.hostId === hostId);
-    const path = (onHost.find(source => source.isDefault) ?? onHost[0])?.path;
-    return path === undefined ? [] : [{
-      name: BB_ANTIGRAVITY_PROJECT_DIR_ENV,
-      value: path,
-      reason: "Apply the permission rules of the Antigravity project with the folder of this BB project",
-      recordValue: true,
-    }];
-  } catch {
+    const path = (onHost.find(source => source.isDefault) ?? onHost[0])?.path ?? null;
+    cache.set(cacheKey, path);
+    return formatProjectDirEntry(path);
+  } catch (error) {
+    if (cache.has(cacheKey)) {
+      const cached = cache.get(cacheKey) ?? null;
+      cache.touch(cacheKey);
+      bb.log?.debug?.(
+        `projects.get failed for ${projectId} on ${hostId}; reusing last known folder: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return formatProjectDirEntry(cached);
+    }
     return [{
       name: BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV,
       value: "1",
@@ -51,6 +70,7 @@ async function projectDirEnv(bb: BbPluginApi, { projectId, hostId }: ProviderEnv
 }
 
 export default async function antigravity(bb: BbPluginApi) {
+  const projectDirCache = new BoundedMap<string, string | null>(MAX_PROJECT_DIR_CACHE);
   const hostClient = bb.hosts?.experimental_client
     ? bb.hosts.experimental_client({ contract: hostContract })
     : null;
@@ -73,9 +93,12 @@ export default async function antigravity(bb: BbPluginApi) {
   registerAntigravityAuthReload(bb, {
     providerId: PROVIDER_ID,
     onReload: usageSource.clearCache,
-    contributeEnv: context => projectDirEnv(bb, context),
+    contributeEnv: context => projectDirEnv(bb, context, projectDirCache),
   });
   registerBuiltinProviderCoexistence(bb);
+  bb.onDispose?.(() => {
+    projectDirCache.clear();
+  });
 
   if (hostClient && bb.rpc?.register) {
     const threadIdentityCache = new BoundedMap<string, CachedThreadTarget>(MAX_THREAD_IDENTITY_CACHE);

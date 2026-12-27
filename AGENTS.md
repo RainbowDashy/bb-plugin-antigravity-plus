@@ -125,15 +125,19 @@ resumes, forks, changes accounts, or shuts down.
   pinning `turn/steer`, and degrading safely when unproxied or unstageable), workspace directory sync via
   `agy-fork.ts` (`syncAgyConversationWorkspace` updates `trajectory_metadata_blob`
   before `session/resume`, `session/load`, and fallback `session/fork` when a
-  thread moves directories), project assignment (`openAgyProject` in
-  `agy-projects.ts` finds or creates the Antigravity project of the thread's BB project
-  folder, which `server.ts` contributes as `BB_ANTIGRAVITY_PROJECT_DIR`, and
-  `assignAgyConversationProject` stores it in the conversation. In a matched or created
-  project, new and natively forked sessions are closed and resumed before the reply,
-  because an `agy` worker reads the project only when it loads a conversation and
-  `--process-per-session` starts a new worker for the resume. A restore that cannot look
-  up or store that project refuses the fresh `session/new` BB would send next. Without a
-  project, a restore stores `default-cli-project` and only logs a failure), guarded ephemeral `model/list` discovery cleanup
+  thread moves directories), project assignment (`findAgyProject` in
+  `agy-projects.ts` reads `<geminiDir>/config/projects/*.json` strictly
+  read-only to match an existing Antigravity project for the thread's BB
+  project folder, which `server.ts` contributes as `BB_ANTIGRAVITY_PROJECT_DIR`
+  with last-known caching on transient lookup errors, and
+  `assignAgyConversationProject` stores it in the conversation. Only in a
+  matched existing project are new and natively forked sessions closed and
+  resumed before the reply, because an `agy` worker reads the project only when
+  it loads a conversation and `--process-per-session` starts a new worker for
+  the resume. A restore that cannot look up or store a matched project refuses
+  the fresh `session/new` BB would send next. Without a matched project, new
+  sessions incur no reopen overhead, no project files are created, and restores
+  store `default-cli-project` while logging failures), guarded ephemeral `model/list` discovery cleanup
   (`cli.ts` passes `--ephemeral-discovery` strictly on `model/list` ACP
   launches; the proxy advertises `sessionCapabilities.delete`, answers
   `session/delete` by sending `session/close` and calling
@@ -181,7 +185,7 @@ resumes, forks, changes accounts, or shuts down.
 | Argument-vector subprocesses (`windowsHide: true`, no shell), sanitized probes, and newline-only framing (no `node:readline`) | Release gate (`scripts/subprocess-policy.mjs`) and host/proxy/probe tests | Static and behavioral |
 | Pinned `@get-bb/plugin-sdk` satisfies `engines.bbPluginSdk` | Release gate and `bb plugin types --check .` | Static |
 | Approval and restore policy | Real SDK bridge tests | Protocol |
-| Canonical presentation, host RPC schemas, and no `as any` in `auth-state.ts`/`auth-reload.ts`/`dialect.ts`/`builtin-provider.ts`/`auto-compaction.ts`/`subagents.ts`/`quota-limit.ts`/`runtime-primitives.ts`/`swarm-*.ts` | TypeScript, release gate, and SDK schema tests | Type, static, and protocol |
+| Canonical presentation, host RPC schemas, and no `as any` in `agy-projects.ts`/`auth-state.ts`/`auth-reload.ts`/`dialect.ts`/`builtin-provider.ts`/`auto-compaction.ts`/`subagents.ts`/`quota-limit.ts`/`runtime-primitives.ts`/`swarm-*.ts` | TypeScript, release gate, and SDK schema tests | Type, static, and protocol |
 | No home writes or hanging import handles | Isolated suite (Ubuntu, macOS, Windows) and derived fresh-process release gate | Process |
 | Runtime sources ship and build outputs stay out of Git | Release gate | Packaging |
 

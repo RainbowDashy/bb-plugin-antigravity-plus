@@ -111,15 +111,16 @@ function setupServerPlugin({
   };
 }
 
-test('threads receive the folder of their BB project on their own machine', async () => {
+test('threads receive the folder of their BB project on their own machine and keep last-known folder on transient lookup errors', async () => {
   let available = true;
+  let hostAPath = '/a/repo';
   const ctx = setupServerPlugin({
     onGetProject: ({ projectId }) => {
       if (!available) throw new Error('unavailable');
       return {
         sources: projectId === 'proj_personal' ? [] : [
           { hostId: 'host-a', path: '/a/extra', isDefault: false },
-          { hostId: 'host-a', path: '/a/repo', isDefault: true },
+          { hostId: 'host-a', path: hostAPath, isDefault: true },
           { hostId: 'host-b', path: '/b/repo', isDefault: false },
         ],
       };
@@ -130,13 +131,35 @@ test('threads receive the folder of their BB project on their own machine', asyn
     .map(({ name, value }) => [name, value]);
   const dir = async context => Object.fromEntries(await resolve(context)).BB_ANTIGRAVITY_PROJECT_DIR;
 
+  available = false;
+  assert.deepEqual(
+    await resolve({ hostId: 'host-a', projectId: 'proj_cold_err' }),
+    [['BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED', '1']],
+    'cold project lookup failure must fail closed',
+  );
+
+  available = true;
   assert.equal(await dir({ hostId: 'host-a' }), '/a/repo');
   assert.equal(await dir({ hostId: 'host-b' }), '/b/repo');
   assert.equal(await dir({ hostId: 'host-c' }), undefined);
   assert.equal(await dir({ hostId: 'host-a', projectId: 'proj_personal' }), undefined);
   assert.equal(await dir({ hostId: 'host-a', projectId: null }), undefined);
+
   available = false;
-  assert.deepEqual(await resolve({ hostId: 'host-a' }), [['BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED', '1']]);
+  assert.deepEqual(
+    await resolve({ hostId: 'host-a' }),
+    [['BB_ANTIGRAVITY_PROJECT_DIR', '/a/repo']],
+    'transient lookup error after resolution must keep last-known folder instead of killing live workers',
+  );
+  assert.deepEqual(
+    await resolve({ hostId: 'host-a', projectId: 'proj_personal' }),
+    [],
+    'transient lookup error for a confirmed hostless project must keep empty env',
+  );
+
+  available = true;
+  hostAPath = '/a/repo-v2';
+  assert.equal(await dir({ hostId: 'host-a' }), '/a/repo-v2', 'live updates refresh the cached folder immediately');
 });
 
 test('reload-auth emits unique non-secret markers, supports --host scoping, and keeps --help side-effect free', async () => {
