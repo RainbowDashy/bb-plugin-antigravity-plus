@@ -57,6 +57,9 @@ resumes, forks, changes accounts, or shuts down.
   (`commitPendingPolicyRequest` pruning superseded older entries and applying
   only the accepted request's inputs on top of accepted state, or
   `discardPendingPolicyRequest` on error), `pendingThreadTeardowns`,
+  `pendingModelListRequestIds` (rewriting empty or `acp-default`-only
+  `model/list` replies into JSON-RPC `-32000` errors so transient discovery
+  failures preserve BB's cached model catalog),
   `sessionInstructions`, `recordNativeModes`/`presentModeControlMessage`, then
   `backgroundTasks`, `closeOpenAssistantStream`, `quotaLimits`, and
   `autoCompactionTracker`. Running `profileBindings` before settling pending
@@ -79,7 +82,10 @@ resumes, forks, changes accounts, or shuts down.
   tasks on flush or startup GC. `closeThread` is the single closing teardown
   path for `thread/stop`, `thread/discard`, `session.ended`, and non-opening
   `session.reset`, emitting `interrupted` `item.close` deltas for active and
-  persisted tasks before removing them from disk.
+  persisted tasks before removing them from disk. Tool classification relies
+  strictly on `inferAntigravityToolName` from `dialect.ts` (retaining `name`
+  and `_meta` across `mergeToolEvent` and processed-event compaction so named
+  MCP tools never fall through to native task branches).
 - `dialect.ts` uses SDK types for items and presentations, sets
   `deferBridgeTools: true` (matching BB's built-in `antigravity` dialect so
   `bb-bridge` stays within `agy`'s MCP tool budget via `bb_search_tools` and
@@ -108,8 +114,9 @@ resumes, forks, changes accounts, or shuts down.
   observed and falling back to completed `PLANNER_RESPONSE` token counts on
   older BB or CLI releases without double-reading the file.
 - `acp-proxy.ts` owns restore, fork, instruction persistence and refresh
-  (capturing `session/new` `_meta` instructions and falling back to
-  `<system_instructions>` lifting), worker env coordination in
+  (capturing `session/new` `_meta` instructions, falling back to
+  `<system_instructions>` lifting, and enforcing the shared 4 MiB serialized
+  UTF-8 byte ceiling on both reads and writes), worker env coordination in
   `createSessionInstructionsCoordinator` (`BB_ANTIGRAVITY_AUTH_STATE` for
   fail-closed auth reload, plus `BB_ANTIGRAVITY_WORKER_STATE` for proactive
   idle worker recycling after `agy` binary updates and bounded one-shot
@@ -140,6 +147,13 @@ resumes, forks, changes accounts, or shuts down.
   `acp-antigravity` coexistence RPC contract, KV dismissal flag, open
   non-archived thread count query, and notice visibility predicate. Never call
   `bb.sdk.providers.setEnabled` automatically on startup.
+- `server.ts` reserves `null` in `resolveThreadTarget` and
+  `emptySwarmBoardSnapshot` in `getSwarmBoard` for confirmed absence (`404` /
+  `*_not_found`, non-Antigravity threads, hostless threads, or missing
+  `thread/identity`), propagating transient lookup and `readSwarmBoard` errors
+  so `app.tsx` retains its last good Swarm snapshot and avoids false absence
+  while `getSwarmScreenshot` keeps its structured `{ found: false, ... }`
+  error contract.
 - `thread-error-status.ts` and `app.tsx` keep a quiet persistent `CircleX`
   sidebar row status on visible failed `antigravity-plus` threads after BB
   clears its unread-error icon. Any future fast-failure notification hooks onto
