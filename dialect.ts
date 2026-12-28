@@ -554,12 +554,17 @@ export function inferAntigravityToolName(event: { name?: string; title?: string;
       return "write_file";
     }
 
-    // Has Path and (StartLine or EndLine or ByteOffset or event.kind === "read") -> "read_file"
+    // Has Path and (StartLine, EndLine, ByteOffset, agy 1.6.1+ multimodal read options, or event.kind === "read") -> "read_file"
     if (
       typeof rawInput.Path === "string" &&
       (rawInput.StartLine !== undefined ||
         rawInput.EndLine !== undefined ||
         rawInput.ByteOffset !== undefined ||
+        rawInput.DocumentOptions !== undefined ||
+        rawInput.SpreadsheetOptions !== undefined ||
+        rawInput.VideoOptions !== undefined ||
+        rawInput.AudioOptions !== undefined ||
+        rawInput.ImageOptions !== undefined ||
         event.kind === "read")
     ) {
       return "read_file";

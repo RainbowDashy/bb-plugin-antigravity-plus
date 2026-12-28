@@ -102,7 +102,8 @@ resumes, forks, changes accounts, or shuts down.
   (`experimental_planStepsPresentation`), formats `enter_plan_mode` and
   `exit_plan_mode` cards, and treats explicit non-empty `event.name` values as
   authoritative in `inferAntigravityToolName` so eager MCP tools never fall
-  through to title or `rawInput` heuristics. Use `detail` and `badge` for tool
+  through to title or `rawInput` heuristics (while keeping `agy 1.6.1+`
+  multimodal `read_file` option keys in the unnamed fallback branch). Use `detail` and `badge` for tool
   cards. Let the
   compiler check `dialect.ts`, `builtin-provider.ts`, and `auto-compaction.ts`
   without `as any`.
@@ -118,9 +119,12 @@ resumes, forks, changes accounts, or shuts down.
   `<system_instructions>` lifting, and enforcing the shared 4 MiB serialized
   UTF-8 byte ceiling on both reads and writes), worker env coordination in
   `createSessionInstructionsCoordinator` (`BB_ANTIGRAVITY_AUTH_STATE` for
-  fail-closed auth reload, plus `BB_ANTIGRAVITY_WORKER_STATE` for proactive
+  fail-closed auth reload, `BB_ANTIGRAVITY_WORKER_STATE` for proactive
   idle worker recycling after `agy` binary updates and bounded one-shot
-  self-healing after `executor_init_failed` turns, requiring populated caller
+  self-healing after `executor_init_failed` turns, and effective
+  `AGY_CLI_AUTO_COMPACT_OVERRIDE` tracking for guarded `requireRestore: true`
+  worker rebuilds when the `autoCompactOverride` setting or `bb machine env`
+  changes mid-thread, requiring populated caller
   `envVars` on `turn/start` when the thread started with caller `envVars`,
   pinning `turn/steer`, and degrading safely when unproxied or unstageable), workspace directory sync via
   `agy-fork.ts` (`syncAgyConversationWorkspace` updates `trajectory_metadata_blob`

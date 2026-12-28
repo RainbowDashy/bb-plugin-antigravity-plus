@@ -17,6 +17,31 @@ const MAX_THREAD_IDENTITY_CACHE = 256;
 const MAX_PROJECT_DIR_CACHE = 256;
 const AUTH_STAMP_RPC_TIMEOUT_MS = 1_500;
 
+export const AGY_CLI_AUTO_COMPACT_OVERRIDE_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
+
+export const AUTO_COMPACT_OVERRIDE_OPTIONS = [
+  "default",
+  "30%",
+  "40%",
+  "50%",
+  "60%",
+  "70%",
+  "80%",
+  "90%",
+] as const;
+export type AutoCompactOverrideOption = (typeof AUTO_COMPACT_OVERRIDE_OPTIONS)[number];
+
+const AUTO_COMPACT_OVERRIDE_PRESET_SET = new Set<string>(
+  AUTO_COMPACT_OVERRIDE_OPTIONS.filter(option => option !== "default"),
+);
+
+/** Maps the `autoCompactOverride` setting to an `AGY_CLI_AUTO_COMPACT_OVERRIDE` value, or `undefined` to inherit CLI/env defaults. */
+export function resolveAutoCompactOverrideEnv(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return AUTO_COMPACT_OVERRIDE_PRESET_SET.has(trimmed) ? trimmed : undefined;
+}
+
 const launchSpec = {
   displayName: "Antigravity Provider +",
   command: "agy",
@@ -286,6 +311,23 @@ export default async function antigravity(bb: BbPluginApi) {
       description: "Pass --sandbox to agy on new threads instead of inheriting your CLI default. Requires a supported OS; Full access can still approve commands outside the sandbox.",
       default: false,
     },
+    autoCompactOverride: {
+      type: "select",
+      label: "Auto-compaction threshold",
+      description: "Set AGY_CLI_AUTO_COMPACT_OVERRIDE as a percentage of the active model's context window (requires agy 1.5.32+; older CLIs ignore it over ACP and use their default). Default defers to bb machine env, shell env, or agy's built-in threshold; an explicit bb machine env value still overrides this setting.",
+      options: [...AUTO_COMPACT_OVERRIDE_OPTIONS],
+      experimental_optionLabels: {
+        default: "Default (CLI default or env)",
+        "30%": "30% of context window",
+        "40%": "40% of context window",
+        "50%": "50% of context window",
+        "60%": "60% of context window",
+        "70%": "70% of context window",
+        "80%": "80% of context window",
+        "90%": "90% of context window",
+      },
+      default: "default",
+    },
   });
   bb.providers.register({
     id: PROVIDER_ID,
@@ -306,6 +348,7 @@ export default async function antigravity(bb: BbPluginApi) {
       const approval = settings.acceptEditsApproval;
       const autoApprove = approval === "auto-in-sandbox" || approval === "auto-all";
       const promptOnSandboxEscape = approval !== "auto-all";
+      const compactOverride = resolveAutoCompactOverrideEnv(settings.autoCompactOverride);
       return {
         autoApprove,
         promptOnSandboxEscape,
@@ -319,6 +362,9 @@ export default async function antigravity(bb: BbPluginApi) {
             "--process-per-session",
             ...(settings.sandbox === true ? ["--sandbox"] : []),
           ],
+          env: compactOverride
+            ? { ...launchSpec.env, [AGY_CLI_AUTO_COMPACT_OVERRIDE_ENV]: compactOverride }
+            : { ...launchSpec.env },
         },
       };
     },
@@ -356,7 +402,7 @@ export default async function antigravity(bb: BbPluginApi) {
         "BB_ANTIGRAVITY_GEMINI_DIR",
         "BB_ANTIGRAVITY_APP_DATA_DIR",
         "BB_AGY_ACP_PROXY",
-        "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+        AGY_CLI_AUTO_COMPACT_OVERRIDE_ENV,
       ],
     },
   });

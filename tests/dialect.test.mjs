@@ -262,6 +262,35 @@ test('infers tool name from rawInput structural shapes', () => {
     }),
     'read_file'
   );
+  for (const [index, optionKey] of ['DocumentOptions', 'SpreadsheetOptions', 'VideoOptions', 'AudioOptions', 'ImageOptions'].entries()) {
+    assert.equal(
+      inferAntigravityToolName({
+        toolCallId: `r18m${index}`,
+        sessionUpdate: 'tool_call',
+        rawInput: { Path: 'report.pdf', [optionKey]: { MediaResolution: 'high' } },
+      }),
+      'read_file',
+      `multimodal ${optionKey} with Path must infer read_file`
+    );
+    assert.equal(
+      inferAntigravityToolName({
+        toolCallId: `r18n${index}`,
+        sessionUpdate: 'tool_call',
+        rawInput: { [optionKey]: { MediaResolution: 'high' } },
+      }),
+      null,
+      `multimodal ${optionKey} without Path must not infer read_file`
+    );
+  }
+  assert.equal(
+    inferAntigravityToolName({
+      toolCallId: 'r18w',
+      sessionUpdate: 'tool_call',
+      rawInput: { Path: 'app.ts', Content: 'hello', DocumentOptions: {} },
+    }),
+    'write_file',
+    'write_file Content check must stay ahead of multimodal read_file fallback'
+  );
 
   // Unknown returns null
   assert.equal(

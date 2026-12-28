@@ -366,7 +366,32 @@ export function isAgyAcpProxyDisabledForRequest(request: unknown): boolean {
 }
 
 const AUTH_EPOCH_ENV_KEY = "BB_ANTIGRAVITY_AUTH_EPOCH";
+const AUTO_COMPACT_OVERRIDE_ENV_KEY = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
 const MAX_TRACKED_AUTH_THREADS = 512;
+
+function readOwnEnvValue(env: unknown, key: string): { present: boolean; value: string | undefined } {
+  if (!env || typeof env !== "object" || Array.isArray(env)) return { present: false, value: undefined };
+  const record = env as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(record, key)) return { present: false, value: undefined };
+  return { present: true, value: typeof record[key] === "string" ? record[key] : undefined };
+}
+
+function readEffectiveAutoCompactOverride(record: Record<string, any>): string | undefined {
+  const fromEnvVars = readOwnEnvValue(record.params?.options?.envVars, AUTO_COMPACT_OVERRIDE_ENV_KEY);
+  if (fromEnvVars.present) return fromEnvVars.value;
+  const specEnv = record.params?.options?.providerOptions?.acpLaunchSpec?.env;
+  return readOwnEnvValue(specEnv, AUTO_COMPACT_OVERRIDE_ENV_KEY).value;
+}
+
+function restoreLaunchSpecCompactOverride(record: Record<string, any>, previous: string | undefined): void {
+  const spec = record.params?.options?.providerOptions?.acpLaunchSpec;
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) return;
+  if (!spec.env || typeof spec.env !== "object" || Array.isArray(spec.env)) {
+    if (previous === undefined) return;
+    spec.env = {};
+  }
+  setEnvValue(spec.env as Record<string, unknown>, AUTO_COMPACT_OVERRIDE_ENV_KEY, previous);
+}
 
 function readAuthEpochMarker(envVars: unknown): string | undefined {
   if (!envVars || typeof envVars !== "object" || Array.isArray(envVars)) return undefined;
@@ -496,6 +521,7 @@ interface LiveThreadState {
   recoveryEpoch: number;
   recoveryState: ExecutorRecoveryState;
   workerState: string | undefined;
+  compactOverride: string | undefined;
   callerHadEnvVars: boolean;
   proxied: boolean;
   appDataDir: string | undefined;
@@ -629,6 +655,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         const binaryPath = resolveBinaryPath(record);
         const binaryStamp = readBinaryStamp(binaryPath);
         const workerState = formatWorkerState(binaryStamp, 0);
+        const compactOverride = readEffectiveAutoCompactOverride(record);
         writeHostWorkerEnv(record, hostAuthState, workerState, true);
         const nextState: LiveThreadState = {
           manualEpoch,
@@ -638,6 +665,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           recoveryEpoch: 0,
           recoveryState: "idle",
           workerState,
+          compactOverride,
           callerHadEnvVars,
           proxied: isProxyActiveForRequest(record),
           appDataDir,
@@ -661,6 +689,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         const binaryPath = resolveBinaryPath(record);
         const binaryStamp = readBinaryStamp(binaryPath);
         const workerState = formatWorkerState(binaryStamp, 0);
+        const compactOverride = readEffectiveAutoCompactOverride(record);
         const autoAuthChanged = method === "thread/resume" &&
           hostAuthState !== undefined &&
           released !== undefined &&
@@ -678,6 +707,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           recoveryEpoch: 0,
           recoveryState: "idle",
           workerState,
+          compactOverride,
           callerHadEnvVars,
           proxied: isProxyActiveForRequest(record),
           appDataDir,
@@ -705,6 +735,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         const observedHostAuthState = readStamp(appDataDir);
         const binaryPath = resolveBinaryPath(record) ?? live?.binaryPath;
         const observedBinaryStamp = readBinaryStamp(binaryPath);
+        const observedCompactOverride = readEffectiveAutoCompactOverride(record);
         const hasCallerEnv = hasNonEmptyCallerEnv(envVars);
         if (!live) {
           // Unattached turn/start (e.g. stray turn after failed resume): never overwrite releasedThreads baseline.
@@ -721,6 +752,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
                 recoveryEpoch: 0,
                 recoveryState: "idle",
                 workerState,
+                compactOverride: observedCompactOverride,
                 callerHadEnvVars: hasCallerEnv,
                 proxied: isProxyActiveForRequest(record),
                 appDataDir,
@@ -739,12 +771,27 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           observedBinaryStamp !== undefined &&
           observedBinaryStamp !== live.binaryStamp;
         const recoveryRequested = canApplyHostState && live.recoveryState === "pending-rebuild";
+        const nextBinaryStamp = authChanged || binaryChanged ? (observedBinaryStamp ?? live.binaryStamp) : live.binaryStamp;
+        const nextRecoveryEpoch = recoveryRequested ? live.recoveryEpoch + 1 : live.recoveryEpoch;
+        const nextWorkerState = formatWorkerState(nextBinaryStamp, nextRecoveryEpoch);
+        // BB's ACP bridge merges `{ ...launchSpec.env, ...options.envVars }` on turn/start only when `options.envVars` is non-empty.
+        const bridgeReconcilesEnv =
+          hasCallerEnv ||
+          (!live.callerHadEnvVars && (effectiveHostAuthState !== undefined || live.workerState !== undefined));
+        const compactOverrideChanged = bridgeReconcilesEnv && observedCompactOverride !== live.compactOverride;
+        const callerSetCompactOverride = readOwnEnvValue(envVars, AUTO_COMPACT_OVERRIDE_ENV_KEY).present;
 
-        const stageAndBuildNextState = (): LiveThreadState => {
-          const nextBinaryStamp = observedBinaryStamp ?? live.binaryStamp;
-          const nextRecoveryEpoch = recoveryRequested ? live.recoveryEpoch + 1 : live.recoveryEpoch;
+        const recordPendingNextState = (nextState: LiveThreadState): void => {
+          if (reqId !== undefined) {
+            pendingAuthByRequestId.set(reqId, { threadId, state: nextState });
+          } else {
+            liveThreads.set(threadId, nextState);
+            releasedThreads.delete(threadId);
+          }
+        };
+
+        const stageAndBuildNextState = (nextCompactOverride: string | undefined): LiveThreadState => {
           const nextRecoveryState: ExecutorRecoveryState = recoveryRequested ? "rebuilt-unproven" : live.recoveryState;
-          const nextWorkerState = formatWorkerState(nextBinaryStamp, nextRecoveryEpoch);
           writeHostWorkerEnv(record, effectiveHostAuthState, nextWorkerState, !live.callerHadEnvVars);
           return {
             manualEpoch: hasCallerEnv ? manualEpoch : live.manualEpoch,
@@ -754,12 +801,15 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
             recoveryEpoch: nextRecoveryEpoch,
             recoveryState: nextRecoveryState,
             workerState: nextWorkerState,
+            compactOverride: nextCompactOverride,
             callerHadEnvVars: live.callerHadEnvVars,
             proxied: live.proxied,
             appDataDir: live.appDataDir,
             dynamicTools: live.dynamicTools,
           };
         };
+
+        const nextCompactOverride = bridgeReconcilesEnv ? observedCompactOverride : live.compactOverride;
 
         if (authChanged) {
           if (!live.proxied) {
@@ -768,20 +818,23 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           if (!stageForThread(record, threadId, stateDir, true, live.dynamicTools)) {
             return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
           }
-          const nextState = stageAndBuildNextState();
-          if (reqId !== undefined) {
-            pendingAuthByRequestId.set(reqId, { threadId, state: nextState });
-          }
+          recordPendingNextState(stageAndBuildNextState(nextCompactOverride));
           return undefined;
         }
-        if ((binaryChanged || recoveryRequested) && live.proxied && stageForThread(record, threadId, stateDir, true, live.dynamicTools)) {
-          const nextState = stageAndBuildNextState();
-          if (reqId !== undefined) {
-            pendingAuthByRequestId.set(reqId, { threadId, state: nextState });
+        if ((binaryChanged || recoveryRequested || compactOverrideChanged) && live.proxied) {
+          if (stageForThread(record, threadId, stateDir, true, live.dynamicTools)) {
+            recordPendingNextState(stageAndBuildNextState(nextCompactOverride));
+            return undefined;
           }
-          return undefined;
+          // Degrade safely without an unguarded rebuild when staging fails on a settings-only compaction change.
+          if (compactOverrideChanged && !callerSetCompactOverride) {
+            restoreLaunchSpecCompactOverride(record, live.compactOverride);
+          }
         }
         writeHostWorkerEnv(record, effectiveHostAuthState, live.workerState, !live.callerHadEnvVars);
+        if (compactOverrideChanged && (!live.proxied || callerSetCompactOverride)) {
+          recordPendingNextState({ ...live, compactOverride: observedCompactOverride });
+        }
       }
       return undefined;
     },

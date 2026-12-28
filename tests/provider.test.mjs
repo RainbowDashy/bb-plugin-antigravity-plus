@@ -1,7 +1,11 @@
 import { emptySwarmBoardSnapshot, swarmBoardSnapshotSchema } from '../swarm-contract.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import plugin from '../server.ts';
+import plugin, {
+  AGY_CLI_AUTO_COMPACT_OVERRIDE_ENV,
+  AUTO_COMPACT_OVERRIDE_OPTIONS,
+  resolveAutoCompactOverrideEnv,
+} from '../server.ts';
 import { experimental_acpLaunchSpecSchema } from '@get-bb/plugin-sdk/provider-bridge/acp';
 
 test('registers a native ACP provider without changing credentials or bypassing approvals', async () => {
@@ -15,6 +19,7 @@ test('registers a native ACP provider without changing credentials or bypassing 
           'subagentsDisabled',
           'acceptEditsApproval',
           'sandbox',
+          'autoCompactOverride',
         ]);
         assert.equal(descriptors.autoOpenSwarmBoard.default, true);
         assert.equal(descriptors.commandDescriptionsEnabled.default, true);
@@ -23,6 +28,12 @@ test('registers a native ACP provider without changing credentials or bypassing 
         assert.equal(descriptors.acceptEditsApproval.default, 'ask');
         assert.deepEqual(descriptors.acceptEditsApproval.options, ['ask', 'auto-in-sandbox', 'auto-all']);
         assert.equal(descriptors.sandbox.default, false);
+        assert.equal(descriptors.autoCompactOverride.type, 'select');
+        assert.equal(descriptors.autoCompactOverride.default, 'default');
+        assert.deepEqual(descriptors.autoCompactOverride.options, [...AUTO_COMPACT_OVERRIDE_OPTIONS]);
+        for (const option of AUTO_COMPACT_OVERRIDE_OPTIONS) {
+          assert.equal(typeof descriptors.autoCompactOverride.experimental_optionLabels?.[option], 'string');
+        }
         return { get: async () => ({}), onChange() {} };
       },
     },
@@ -97,6 +108,28 @@ test('deriveProviderOptions always isolates sessions and maps approval and sandb
       commandDescriptionsEnabled !== false
     );
   }
+
+  // autoCompactOverride select mapping and safe fallback
+  assert.equal(resolveAutoCompactOverrideEnv(undefined), undefined);
+  assert.equal(resolveAutoCompactOverrideEnv('default'), undefined);
+  assert.equal(resolveAutoCompactOverrideEnv(''), undefined);
+  assert.equal(resolveAutoCompactOverrideEnv(' 80% '), '80%');
+  assert.equal(resolveAutoCompactOverrideEnv('100%'), undefined);
+  assert.equal(resolveAutoCompactOverrideEnv('700K'), undefined);
+  assert.equal(resolveAutoCompactOverrideEnv(80), undefined);
+
+  for (const preset of AUTO_COMPACT_OVERRIDE_OPTIONS.filter(option => option !== 'default')) {
+    const derived = provider.deriveProviderOptions({ settings: { autoCompactOverride: preset } });
+    const spec = experimental_acpLaunchSpecSchema.parse(derived.acpLaunchSpec);
+    assert.deepEqual(spec.env, { [AGY_CLI_AUTO_COMPACT_OVERRIDE_ENV]: preset });
+  }
+  for (const fallback of [undefined, 'default', '', 'bogus', '120%', 80, null]) {
+    const derived = provider.deriveProviderOptions({ settings: { autoCompactOverride: fallback } });
+    const spec = experimental_acpLaunchSpecSchema.parse(derived.acpLaunchSpec);
+    assert.deepEqual(spec.env, {});
+  }
+  // Ensure deriveProviderOptions never mutates shared base launchSpec.env
+  assert.deepEqual(provider.experimental_bridgeOptions.acpLaunchSpec.env, {});
   assert.ok(provider.experimental_nativeSkillRoots.user.includes('.gemini/antigravity-cli/skills'));
   const userRootPaths = provider.experimental_nativeSkillRoots.user.map(
     root => (typeof root === 'string' ? root : root.path)

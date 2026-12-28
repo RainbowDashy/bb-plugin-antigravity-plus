@@ -37,6 +37,7 @@ if (process.env.AGY_TEST_BOOTSTRAP_RECORD) {
   appendFileSync(process.env.AGY_TEST_BOOTSTRAP_RECORD, JSON.stringify({
     args: process.argv.slice(2), cwd: process.cwd(),
     electronRunAsNode: process.env.ELECTRON_RUN_AS_NODE ?? null,
+    autoCompactOverride: process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? null,
   }) + '\n');
 }
 

@@ -3855,3 +3855,405 @@ test('instruction writers enforce the 4 MiB serialized UTF-8 byte cap for both p
   }, dir), undefined);
   assert.equal(existsSync(join(dir, 'pending', 'thr_non_guarded.json')), false, 'oversized non-guarded thread/resume must clear any stale pending file');
 });
+
+test('coordinator stages guarded restore on mid-thread autoCompactOverride changes and degrades safely when unstageable', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-compact-coord-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const makeWrappedSpec = env => ({
+    displayName: 'Antigravity',
+    command: process.execPath,
+    args: ['/plugin/host.js', AGY_ACP_PROXY_FLAG, '/usr/local/bin/agy', 'acp'],
+    env: { ...env },
+  });
+  const pendingPath = threadId => join(dir, 'pending', `${threadId}.json`);
+  const coord = createSessionInstructionsCoordinator({
+    resolveAppDataDir: () => dir,
+    readAuthStateStamp: () => 'file:1:1:10',
+    readBinaryStamp: () => 'bin:1:1:10',
+  });
+
+  // 1. Start on default (no override) with caller envVars.
+  assert.equal(coord.handleInboundRequest({
+    id: 1,
+    method: 'thread/start',
+    params: {
+      threadId: 'thr_compact',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_compact' },
+        instructions: 'Base rules.',
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({}) },
+      },
+    },
+  }, dir), undefined);
+  coord.processStdoutMessage({ id: 1, result: { providerThreadId: 'sess-compact' } });
+  assert.equal(existsSync(pendingPath('thr_compact')), false);
+
+  // 2. Changing autoCompactOverride to 80% stages requireRestore + fresh instructions, committed only after non-error reply.
+  const to80 = {
+    id: 2,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_compact',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_compact' },
+        instructions: 'Updated rules.',
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+      },
+    },
+  };
+  assert.equal(coord.handleInboundRequest(to80, dir), undefined);
+  const staged = JSON.parse(readFileSync(pendingPath('thr_compact'), 'utf8'));
+  assert.equal(staged.requireRestore, true);
+  assert.equal(staged.instructions, 'Updated rules.');
+
+  // Rejected turn rolls back pending state so the next retry still detects the change.
+  coord.processStdoutMessage({ id: 2, error: { code: -32000, message: 'rejected' } });
+  rmSync(pendingPath('thr_compact'), { force: true });
+
+  const retry80 = {
+    id: 3,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_compact',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_compact' },
+        instructions: 'Updated rules.',
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+      },
+    },
+  };
+  assert.equal(coord.handleInboundRequest(retry80, dir), undefined);
+  assert.equal(JSON.parse(readFileSync(pendingPath('thr_compact'), 'utf8')).requireRestore, true);
+  coord.processStdoutMessage({ id: 3, result: { turnId: 't-80' } });
+  rmSync(pendingPath('thr_compact'), { force: true });
+
+  // 3. Steady state at 80% does NOT re-stage pending launch.
+  assert.equal(coord.handleInboundRequest({
+    id: 4,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_compact',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_compact' },
+        instructions: 'Updated rules.',
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+      },
+    },
+  }, dir), undefined);
+  assert.equal(existsSync(pendingPath('thr_compact')), false);
+
+  // 4. Stripped turn/start without caller envVars on a callerHadEnvVars thread does NOT falsely stage.
+  assert.equal(coord.handleInboundRequest({
+    id: 5,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_compact',
+      options: {
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '60%' }) },
+      },
+    },
+  }, dir), undefined);
+  assert.equal(existsSync(pendingPath('thr_compact')), false);
+
+  // 5. Unstageable settings-only change (oversized instructions) degrades safely by restoring launchSpec.env to 80%.
+  const unstageable = {
+    id: 6,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_compact',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_compact' },
+        instructions: 'x'.repeat(4 * 1024 * 1024),
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '60%' }) },
+      },
+    },
+  };
+  assert.equal(coord.handleInboundRequest(unstageable, dir), undefined);
+  assert.equal(
+    unstageable.params.options.providerOptions.acpLaunchSpec.env.AGY_CLI_AUTO_COMPACT_OVERRIDE,
+    '80%',
+    'unstageable settings-only change must pin launchSpec.env back to prior override to avoid an unguarded rebuild',
+  );
+  assert.equal(existsSync(pendingPath('thr_compact')), false);
+
+  // 6. Explicit envVars (bb machine env) takes precedence over launchSpec.env; changing shadowed dropdown does not stage.
+  assert.equal(coord.handleInboundRequest({
+    id: 7,
+    method: 'thread/start',
+    params: {
+      threadId: 'thr_shadow',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_shadow', AGY_CLI_AUTO_COMPACT_OVERRIDE: '700K' },
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+      },
+    },
+  }, dir), undefined);
+  coord.processStdoutMessage({ id: 7, result: { providerThreadId: 'sess-shadow' } });
+  assert.equal(coord.handleInboundRequest({
+    id: 8,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_shadow',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_shadow', AGY_CLI_AUTO_COMPACT_OVERRIDE: '700K' },
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '60%' }) },
+      },
+    },
+  }, dir), undefined);
+  assert.equal(existsSync(pendingPath('thr_shadow')), false, 'changing a dropdown shadowed by bb machine env must not stage a rebuild');
+});
+
+test('real host bridge forwards autoCompactOverride, lets bb machine env override it, rebuilds guardedly on change, and pins turn/steer', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env, launches } = setupFakeAgy(t, agent);
+  const bootstrapFile = join(root, 'compact-bootstrap.jsonl');
+  const recordFile = join(root, 'compact-record.jsonl');
+  const readBootstrap = () => readFileSync(bootstrapFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  const withCompactSpec = (base, override) => ({
+    ...base.options,
+    providerOptions: {
+      ...base.options.providerOptions,
+      acpLaunchSpec: {
+        ...base.options.providerOptions.acpLaunchSpec,
+        env: override ? { AGY_CLI_AUTO_COMPACT_OVERRIDE: override } : {},
+      },
+    },
+  });
+
+  // Part 1: default -> 80% -> bb machine env 700K -> shadowed 60% -> default (clean host env, deterministic on hosts that export AGY_CLI_AUTO_COMPACT_OVERRIDE).
+  const cleanEnv = { ...env };
+  delete cleanEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+  await withHost(
+    { ...cleanEnv, AGY_TEST_BOOTSTRAP_RECORD: bootstrapFile, AGY_TEST_SYSTEM_PROMPT_CAPABILITY: '1', RECORD_FILE: recordFile },
+    async ({ call, messages, waitFor }) => {
+      const base = sessionParams(root, 'thr_compact_live');
+      const started = await call('thread/start', {
+        ...base,
+        options: {
+          ...withCompactSpec(base, undefined),
+          envVars: { BB_THREAD_ID: 'thr_compact_live' },
+          instructions: 'Compact v1.',
+        },
+      });
+      const sessionId = started.result?.providerThreadId;
+      assert.ok(sessionId, JSON.stringify(started));
+
+      const runTurn = async (clientRequestId, text, override, extraEnv = {}, instructions = 'Compact v1.') => {
+        const from = messages.length;
+        const res = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId,
+          input: [{ type: 'text', text }],
+          options: {
+            ...withCompactSpec(base, override),
+            envVars: { BB_THREAD_ID: 'thr_compact_live', ...extraEnv },
+            instructions,
+          },
+        });
+        assert.ok(res.result, JSON.stringify(res));
+        await waitFor(m => messages.indexOf(m) >= from && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+      };
+
+      await runTurn('creq_cmpa222222', 'turn 1 default', undefined);
+      assert.equal(launches().length, 1);
+      assert.equal(readBootstrap().at(-1).autoCompactOverride, null);
+
+      // Switch setting from default -> 80%: recycles worker with 80%, restores sessionId, refreshes instructions.
+      await runTurn('creq_cmpa222223', 'turn 2 at 80%', '80%', {}, 'Compact v2.');
+      assert.equal(launches().length, 2, 'changing autoCompactOverride to 80% must recycle worker on next turn/start');
+      assert.equal(readBootstrap().at(-1).autoCompactOverride, '80%');
+
+      // Explicit bb machine env (700K) takes precedence over plugin setting (80%).
+      await runTurn('creq_cmpa222224', 'turn 3 machine env 700K', '80%', { AGY_CLI_AUTO_COMPACT_OVERRIDE: '700K' }, 'Compact v2.');
+      assert.equal(launches().length, 3, 'explicit bb machine env must override plugin setting');
+      assert.equal(readBootstrap().at(-1).autoCompactOverride, '700K');
+
+      // Changing the shadowed plugin setting (80% -> 60%) while bb machine env stays 700K must NOT respawn.
+      await runTurn('creq_cmpa222225', 'turn 4 shadowed 60%', '60%', { AGY_CLI_AUTO_COMPACT_OVERRIDE: '700K' }, 'Compact v2.');
+      assert.equal(launches().length, 3, 'changing a shadowed plugin setting must not recycle the worker');
+
+      // Clearing both bb machine env and plugin setting returns cleanly to CLI default (null).
+      await runTurn('creq_cmpa222226', 'turn 5 back to default', undefined, {}, 'Compact v3.');
+      assert.equal(launches().length, 4, 'reverting to default must recycle worker without override');
+      assert.equal(readBootstrap().at(-1).autoCompactOverride, null);
+
+      const recorded = readRecorded();
+      assert.equal(recorded.filter(m => m.method === 'session/new').length, 1, 'compaction setting rebuilds must preserve history via session/resume');
+      const resumes = recorded.filter(m => (m.method === 'session/resume' || m.method === 'session/load') && m.params?.sessionId === sessionId);
+      assert.equal(resumes.length, 3);
+      assert.ok(
+        resumes.some(m => String(m.params?._meta?.antigravity?.systemPrompt?.append ?? '').includes('Compact v2.')),
+        'rebuilt worker must receive refreshed instructions via _meta.antigravity.systemPrompt.append',
+      );
+      assert.ok(
+        resumes.some(m => String(m.params?._meta?.antigravity?.systemPrompt?.append ?? '').includes('Compact v3.')),
+        'reverted worker must also receive refreshed instructions via _meta.antigravity.systemPrompt.append',
+      );
+    },
+  );
+
+  // Part 1b: Ambient host shell AGY_CLI_AUTO_COMPACT_OVERRIDE is inherited on default, overridden by plugin setting, and restored on default.
+  {
+    const { root: ambRoot, env: ambEnv, launches: ambLaunches } = setupFakeAgy(t, agent);
+    const ambBootstrap = join(ambRoot, 'amb-bootstrap.jsonl');
+    const readAmb = () => readFileSync(ambBootstrap, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    await withHost(
+      { ...ambEnv, AGY_CLI_AUTO_COMPACT_OVERRIDE: '850000', AGY_TEST_BOOTSTRAP_RECORD: ambBootstrap },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(ambRoot, 'thr_compact_ambient');
+        const started = await call('thread/start', {
+          ...base,
+          options: { ...withCompactSpec(base, undefined), envVars: { BB_THREAD_ID: 'thr_compact_ambient' } },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+        const runTurn = async (clientRequestId, text, override) => {
+          const from = messages.length;
+          const res = await call('turn/start', {
+            ...base,
+            providerThreadId: sessionId,
+            clientRequestId,
+            input: [{ type: 'text', text }],
+            options: { ...withCompactSpec(base, override), envVars: { BB_THREAD_ID: 'thr_compact_ambient' } },
+          });
+          assert.ok(res.result, JSON.stringify(res));
+          await waitFor(m => messages.indexOf(m) >= from && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+        };
+        await runTurn('creq_cmpd222222', 'ambient default', undefined);
+        assert.equal(ambLaunches().length, 1);
+        assert.equal(readAmb().at(-1).autoCompactOverride, '850000', 'default setting must inherit ambient host shell env');
+        await runTurn('creq_cmpd222223', 'override ambient with 80%', '80%');
+        assert.equal(ambLaunches().length, 2);
+        assert.equal(readAmb().at(-1).autoCompactOverride, '80%', 'plugin setting must override ambient host shell env');
+        await runTurn('creq_cmpd222224', 'revert to ambient default', undefined);
+        assert.equal(ambLaunches().length, 3);
+        assert.equal(readAmb().at(-1).autoCompactOverride, '850000', 'reverting to default must restore ambient host shell env');
+      },
+    );
+  }
+
+  // Part 2: When session/resume fails during a compaction-setting rebuild, requireRestore refuses empty-session fallback.
+  {
+    const { root: failRoot, env: failEnv, launches: failLaunches } = setupFakeAgy(t, agent);
+    const cleanFailEnv = { ...failEnv };
+    delete cleanFailEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+    await withHost(
+      { ...cleanFailEnv, AGY_TEST_FAIL_RESUME: '1' },
+      async ({ call }) => {
+        const base = sessionParams(failRoot, 'thr_compact_fail_restore');
+        const started = await call('thread/start', {
+          ...base,
+          options: {
+            ...withCompactSpec(base, undefined),
+            envVars: { BB_THREAD_ID: 'thr_compact_fail_restore' },
+          },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+
+        const rebuilt = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_cmpb222222',
+          input: [{ type: 'text', text: 'apply 80%' }],
+          options: {
+            ...withCompactSpec(base, '80%'),
+            envVars: { BB_THREAD_ID: 'thr_compact_fail_restore' },
+          },
+        });
+        assert.ok(rebuilt.error, 'failed session/resume during compaction-setting rebuild must fail closed instead of opening a fresh session');
+        assert.match(rebuilt.error.message, /Refusing to start an empty session/i);
+        assert.equal(failLaunches().length, 2);
+
+        // Retrying after the failed restore must still guard against empty-session fallback (live state did not advance).
+        const retried = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_cmpb222223',
+          input: [{ type: 'text', text: 'retry 80%' }],
+          options: {
+            ...withCompactSpec(base, '80%'),
+            envVars: { BB_THREAD_ID: 'thr_compact_fail_restore' },
+          },
+        });
+        assert.ok(retried.error, 'retry after failed restore must still fail closed');
+        assert.match(retried.error.message, /Refusing to start an empty session/i);
+        assert.equal(failLaunches().length, 3);
+      },
+    );
+  }
+
+  // Part 3: Mid-turn turn/steer carrying a changed autoCompactOverride must NOT rebuild or interrupt the active turn.
+  {
+    const { root: steerRoot, env: steerEnv, launches: steerLaunches } = setupFakeAgy(t, agent);
+    const cleanSteerEnv = { ...steerEnv };
+    delete cleanSteerEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+    const steerBootstrap = join(steerRoot, 'steer-bootstrap.jsonl');
+    await withHost(
+      { ...cleanSteerEnv, AGY_TEST_STEER_STREAM: '1', AGY_TEST_BOOTSTRAP_RECORD: steerBootstrap },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(steerRoot, 'thr_compact_steer');
+        const started = await call('thread/start', {
+          ...base,
+          options: {
+            ...withCompactSpec(base, '80%'),
+            envVars: { BB_THREAD_ID: 'thr_compact_steer' },
+          },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+        const turn = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_cmpc222222',
+          input: [{ type: 'text', text: 'start long turn' }],
+          options: {
+            ...withCompactSpec(base, '80%'),
+            envVars: { BB_THREAD_ID: 'thr_compact_steer' },
+          },
+        });
+        assert.ok(turn.result, JSON.stringify(turn));
+        await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'item.textDelta' && d.text === 'half written reply'));
+
+        const steerFrom = messages.length;
+        const steer = await call('turn/steer', {
+          ...base,
+          providerThreadId: sessionId,
+          expectedTurnId: 'turn-1',
+          clientRequestId: 'creq_cmpc222223',
+          input: [{ type: 'text', text: 'keep going' }],
+          options: {
+            ...withCompactSpec(base, '40%'),
+            envVars: { BB_THREAD_ID: 'thr_compact_steer' },
+          },
+        });
+        assert.ok(steer.result, JSON.stringify(steer));
+        await waitFor(m => messages.indexOf(m) >= steerFrom && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+        assert.equal(steerLaunches().length, 1, 'turn/steer with changed autoCompactOverride must not restart the active worker');
+        const bootsAfterSteer = readFileSync(steerBootstrap, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+        assert.equal(bootsAfterSteer.length, 1);
+        assert.equal(bootsAfterSteer[0].autoCompactOverride, '80%');
+
+        // Next turn/start applies the pending 40% change cleanly between turns.
+        const nextFrom = messages.length;
+        const nextTurn = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_cmpc222224',
+          input: [{ type: 'text', text: 'apply 40% next turn' }],
+          options: {
+            ...withCompactSpec(base, '40%'),
+            envVars: { BB_THREAD_ID: 'thr_compact_steer' },
+          },
+        });
+        assert.ok(nextTurn.result, JSON.stringify(nextTurn));
+        await waitFor(m => messages.indexOf(m) >= nextFrom && m.method === 'session/replaced');
+        assert.equal(steerLaunches().length, 2, 'next turn/start after steer must rebuild with 40%');
+        const bootsAfterNext = readFileSync(steerBootstrap, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+        assert.equal(bootsAfterNext.at(-1).autoCompactOverride, '40%');
+      },
+    );
+  }
+});
