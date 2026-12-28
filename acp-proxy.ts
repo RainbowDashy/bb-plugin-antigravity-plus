@@ -1092,7 +1092,6 @@ interface ActiveTurn {
   readonly sessionId: string;
   readonly clientPromptId: unknown;
   currentAgentPromptId: unknown;
-  sentToAgent: boolean;
   cancelled: boolean;
   accumulatedUsage?: Json;
   cancelledFallbackResponse?: Json;
@@ -1292,15 +1291,11 @@ export class AgyAcpProxy {
               sessionId: promptSessionId,
               clientPromptId: message.id,
               currentAgentPromptId: message.id,
-              sentToAgent: false,
               cancelled: false,
               queuedSteers: [],
             };
             this.activeTurnsBySession.set(promptSessionId, turn);
             this.activeTurnByAgentId.set(message.id, turn);
-            if (this.liftInstructions(message, params, line, turn)) return;
-            turn.sentToAgent = true;
-            break;
           }
           if (this.liftInstructions(message, params, line)) return;
           break;
@@ -1337,6 +1332,7 @@ export class AgyAcpProxy {
   }
 
   private dispatchSteer(turn: ActiveTurn, clientSteerId: unknown, params: Json): void {
+    this.deniedSessions.delete(turn.sessionId);
     const agentPromptId = `${INTERNAL_ID_PREFIX}steer-${++this.seq}`;
     turn.pendingSteer = { clientSteerId, agentPromptId };
     this.activeTurnByAgentId.set(agentPromptId, turn);
@@ -1362,10 +1358,10 @@ export class AgyAcpProxy {
       return this.replySteerOutcome(message.id, "promptRequired");
     }
     const turn = this.activeTurnsBySession.get(sessionId);
-    if (!turn || !turn.sentToAgent) {
+    if (!turn) {
       return this.replySteerOutcome(message.id, "promptRequired");
     }
-    if (turn.cancelled || this.cancelledSessions.has(sessionId) || this.followUpBlocked > 0 || isCompactPrompt(params)) {
+    if (turn.cancelled || this.cancelledSessions.has(sessionId) || isCompactPrompt(params)) {
       return this.replySteerOutcome(message.id, "refused");
     }
     if (turn.pendingSteer !== undefined) {
@@ -1388,7 +1384,9 @@ export class AgyAcpProxy {
         this.options.toClient(JSON.stringify({ ...fallback, id: turn.clientPromptId, result }));
         return;
       }
-      if (isExecutorBusyError(message.error)) {
+      // Translate executor-busy into retryable session_busy only for the initial unpromoted prompt;
+      // retrying after a steer was promoted would replay the original superseded instruction.
+      if (turn.currentAgentPromptId === turn.clientPromptId && isExecutorBusyError(message.error)) {
         const { data, message: errorMessage } = message.error;
         const existingData = data && typeof data === "object" && !Array.isArray(data) ? data : {};
         const details = typeof data === "string" ? data : existingData.details ?? errorMessage;
@@ -1425,14 +1423,14 @@ export class AgyAcpProxy {
     if (turn.pendingSteer && turn.pendingSteer.agentPromptId === message.id) {
       const steer = turn.pendingSteer;
       turn.pendingSteer = undefined;
-      if (message.error) {
+      if (message.error || turn.cancelled || message.result?.stopReason === "cancelled") {
         this.replySteerOutcome(steer.clientSteerId, "refused");
         this.refuseQueuedSteers(turn);
         return;
       }
       turn.accumulatedUsage = mergePromptUsage(turn.accumulatedUsage, message.result?.usage);
       this.replySteerOutcome(steer.clientSteerId, "injected");
-      if (!turn.cancelled && turn.queuedSteers.length > 0) {
+      if (turn.queuedSteers.length > 0) {
         const next = turn.queuedSteers.shift()!;
         this.dispatchSteer(turn, next.clientSteerId, next.params);
       }
@@ -1459,7 +1457,12 @@ export class AgyAcpProxy {
       if (turn.cancelled) {
         // Wait for agy to finish cancelling the in-flight steer prompt before replying to the client prompt.
         turn.accumulatedUsage = mergePromptUsage(turn.accumulatedUsage, message.result?.usage);
-        if (!message.error) turn.cancelledFallbackResponse = message;
+        if (!message.error) {
+          turn.cancelledFallbackResponse = {
+            ...message,
+            result: { ...(message.result && typeof message.result === "object" ? message.result : {}), stopReason: "cancelled" },
+          };
+        }
         turn.currentAgentPromptId = steer.agentPromptId;
         return;
       }
@@ -1948,7 +1951,7 @@ export class AgyAcpProxy {
     return JSON.stringify({ ...message, params: { ...params, _meta: withSystemPrompt(params._meta, instructions) } });
   }
 
-  private liftInstructions(message: Json, params: Json, line: string, turn?: ActiveTurn): boolean {
+  private liftInstructions(message: Json, params: Json, line: string): boolean {
     const sessionId = params.sessionId;
     const prompt = params.prompt;
     if (typeof sessionId !== "string" || !Array.isArray(prompt) || prompt.length < 2) return false;
@@ -1965,7 +1968,6 @@ export class AgyAcpProxy {
       mcpServers: Array.isArray(session.mcpServers) ? session.mcpServers : [],
       _meta: withSystemPrompt(undefined, instructions),
     }, response => {
-      if (turn) turn.sentToAgent = true;
       if (response.error) {
         this.options.log?.(`session/resume with system prompt failed; sending instructions in the prompt: ${JSON.stringify(response.error)}`);
         this.options.toAgent(line);

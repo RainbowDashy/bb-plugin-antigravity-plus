@@ -4605,6 +4605,96 @@ test('proxy advertises _meta.steering.supported, translates _session/steering in
     p.fromAgent(line({ id: s1.id, result: { stopReason: 'cancelled' } }));
     assert.equal(toClient.length, beforeLate, 'late reply to orphaned internal steer must be swallowed');
   }
+
+  // 7. Promoted steer failing with executor-busy must NOT translate to retryable -32003 (which would replay original prompt).
+  {
+    const toAgent = [];
+    const toClient = [];
+    const p = new AgyAcpProxy({ toAgent: l => toAgent.push(JSON.parse(l)), toClient: l => toClient.push(JSON.parse(l)), store: createInstructionStore(undefined) });
+    p.fromClient(line({ id: 50, method: 'session/prompt', params: { sessionId: 's5', prompt: [{ type: 'text', text: 'ORIGINAL' }] } }));
+    p.fromClient(line({ id: 51, method: '_session/steering', params: { sessionId: 's5', prompt: [{ type: 'text', text: 'STEER' }] } }));
+    const s1 = toAgent.at(-1);
+    p.fromAgent(line({ id: 50, result: { stopReason: 'end_turn' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 51, result: { outcome: 'injected' } });
+    p.fromAgent(line({ id: s1.id, error: { code: -32603, message: 'executor has not processed the previous input yet' } }));
+    assert.equal(toClient.at(-1).id, 50);
+    assert.equal(toClient.at(-1).error?.code, -32603, 'promoted steer busy error must stay -32603 so BB does not replay ORIGINAL');
+  }
+
+  // 8. Steering clears earlier permission denial; denied permission after steer merges accumulated usage across follow-up.
+  {
+    const toAgent = [];
+    const toClient = [];
+    const p = new AgyAcpProxy({ toAgent: l => toAgent.push(JSON.parse(l)), toClient: l => toClient.push(JSON.parse(l)), store: createInstructionStore(undefined) });
+    p.fromClient(line({ id: 60, method: 'session/prompt', params: { sessionId: 's6', prompt: [{ type: 'text', text: 'run cmd' }] } }));
+    p.fromAgent(line({ id: 'perm-1', method: 'session/request_permission', params: { sessionId: 's6', options: [{ optionId: 'deny', kind: 'reject_once' }] } }));
+    p.fromClient(line({ id: 'perm-1', result: { outcome: { outcome: 'selected', optionId: 'deny' } } }));
+    // User steers -> earlier denial is cleared so finishing steer silently does NOT emit stale denied-permission follow-up.
+    p.fromClient(line({ id: 61, method: '_session/steering', params: { sessionId: 's6', prompt: [{ type: 'text', text: 'never mind, do B' }] } }));
+    const s1 = toAgent.at(-1);
+    p.fromAgent(line({ id: 60, result: { stopReason: 'end_turn', usage: { totalTokens: 50, inputTokens: 40, outputTokens: 10 } } }));
+    const beforeEnd = toAgent.length;
+    p.fromAgent(line({ id: s1.id, result: { stopReason: 'end_turn', usage: { totalTokens: 30, inputTokens: 20, outputTokens: 10 } } }));
+    assert.equal(toAgent.length, beforeEnd, 'steer must clear pre-steer permission denial so no stale follow-up fires');
+    assert.equal(toClient.at(-1).id, 60);
+
+    // Denial occurring AFTER steer promotion runs follow-up and merges U1 + U2 + U3.
+    p.fromClient(line({ id: 62, method: 'session/prompt', params: { sessionId: 's6', prompt: [{ type: 'text', text: 'part 1' }] } }));
+    p.fromClient(line({ id: 63, method: '_session/steering', params: { sessionId: 's6', prompt: [{ type: 'text', text: 'part 2' }] } }));
+    const s2 = toAgent.at(-1);
+    p.fromAgent(line({ id: 62, result: { stopReason: 'end_turn', usage: { totalTokens: 100, inputTokens: 80, outputTokens: 20 } } }));
+    p.fromAgent(line({ id: 'perm-2', method: 'session/request_permission', params: { sessionId: 's6', options: [{ optionId: 'deny', kind: 'reject_once' }] } }));
+    p.fromClient(line({ id: 'perm-2', result: { outcome: { outcome: 'selected', optionId: 'deny' } } }));
+    p.fromAgent(line({ id: s2.id, result: { stopReason: 'end_turn', usage: { totalTokens: 60, inputTokens: 50, outputTokens: 10 } } }));
+    const followUp = toAgent.at(-1);
+    assert.equal(followUp.method, 'session/prompt');
+    p.fromAgent(line({ id: followUp.id, result: { stopReason: 'end_turn', usage: { totalTokens: 40, inputTokens: 30, outputTokens: 10 } } }));
+    assert.deepEqual(toClient.at(-1), {
+      jsonrpc: '2.0',
+      id: 62,
+      result: { stopReason: 'end_turn', usage: { totalTokens: 200, inputTokens: 160, outputTokens: 40 } },
+    });
+  }
+
+  // 9. Cancel orderings: steer replying cancelled before P1 gets refused; cancelled turn with end_turn P1 + errored S1 reports cancelled.
+  {
+    const toAgent = [];
+    const toClient = [];
+    const p = new AgyAcpProxy({ toAgent: l => toAgent.push(JSON.parse(l)), toClient: l => toClient.push(JSON.parse(l)), store: createInstructionStore(undefined) });
+    p.fromClient(line({ id: 70, method: 'session/prompt', params: { sessionId: 's7', prompt: [{ type: 'text', text: 'work' }] } }));
+    p.fromClient(line({ id: 71, method: '_session/steering', params: { sessionId: 's7', prompt: [{ type: 'text', text: 'steer' }] } }));
+    const s1 = toAgent.at(-1);
+    p.fromClient(line({ method: 'session/cancel', params: { sessionId: 's7' } }));
+    p.fromAgent(line({ id: s1.id, result: { stopReason: 'cancelled' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 71, result: { outcome: 'refused' } });
+    p.fromAgent(line({ id: 70, result: { stopReason: 'cancelled' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 70, result: { stopReason: 'cancelled' } });
+
+    // Reverse: P1 ended end_turn right as cancel hit, then S1 errored -> P1 must report cancelled (not end_turn).
+    p.fromClient(line({ id: 72, method: 'session/prompt', params: { sessionId: 's7', prompt: [{ type: 'text', text: 'work 2' }] } }));
+    p.fromClient(line({ id: 73, method: '_session/steering', params: { sessionId: 's7', prompt: [{ type: 'text', text: 'steer 2' }] } }));
+    const s2 = toAgent.at(-1);
+    p.fromClient(line({ method: 'session/cancel', params: { sessionId: 's7' } }));
+    p.fromAgent(line({ id: 72, result: { stopReason: 'end_turn' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 73, result: { outcome: 'refused' } });
+    p.fromAgent(line({ id: s2.id, error: { code: -32000, message: 'cancelled' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 72, result: { stopReason: 'cancelled' } });
+  }
+
+  // 10. _session/steering is a guarded client method in createProxyLineHandlers (fails closed instead of forwarding raw).
+  {
+    const toAgentRaw = [];
+    const toClient = [];
+    const handlers = createProxyLineHandlers({
+      proxy: { fromClient() { throw new Error('boom'); }, fromAgent() {} },
+      toAgentRaw: l => toAgentRaw.push(l),
+      toClient: l => toClient.push(JSON.parse(l)),
+    });
+    handlers.onClientLine(line({ id: 80, method: '_session/steering', params: { sessionId: 's8', prompt: [{ type: 'text', text: 'hi' }] } }));
+    assert.equal(toAgentRaw.length, 0, 'failing _session/steering must not leak raw to agy');
+    assert.equal(toClient[0]?.id, 80);
+    assert.equal(toClient[0]?.error?.code, -32000);
+  }
 });
 
 test('real host bridge steers running agy turns in place during an open tool call, sums usage across steers, falls back on refusal, and allows unattended user steer (#26, #27)', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
