@@ -4601,7 +4601,7 @@ test('real host bridge forwards autoCompactOverride, lets bb machine env overrid
   // reconcileExecutionSettings spawns a second worker for a reverted/changed value that fails resume (spawn 4),
   // remainingRestores=2 keeps requireRestore active on spawn 4 and prevents session/new fallback.
   {
-    const { root: twoRoot, env: twoEnv, launches: twoLaunches } = setupFakeAgy(t, agent);
+    const { root: twoRoot, env: twoEnv, stateDir: twoStateDir, launches: twoLaunches } = setupFakeAgy(t, agent);
     const cleanTwoEnv = { ...twoEnv };
     delete cleanTwoEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE;
     const twoRecord = join(twoRoot, 'two-spawn-record.jsonl');
@@ -4671,6 +4671,11 @@ test('real host bridge forwards autoCompactOverride, lets bb machine env overrid
         assert.ok(recovered.result, JSON.stringify(recovered));
         await waitFor(m => messages.indexOf(m) >= from && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
         assert.equal(readTwo().filter(m => m.method === 'session/new').length, 1);
+        assert.equal(
+          existsSync(join(twoStateDir, 'acp-proxy', 'instructions', 'pending', 'thr_compact_two_spawn.json')),
+          false,
+          'accepted guarded recovery turn must remove any unconsumed second-spawn pending file after bridge spawns settle',
+        );
       },
     );
   }

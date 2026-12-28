@@ -11,6 +11,7 @@ import {
   experimental_useTabVisible,
   useBbNavigate,
   useRpc,
+  useSdk,
   useSettings,
   type ExperimentalPanelController,
   type ExperimentalThreadContextSegmentInput,
@@ -2574,6 +2575,102 @@ function BuiltinProviderNoticeOverlay() {
   );
 }
 
+const AUTO_COMPACT_OVERRIDE_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
+
+interface AutoCompactMachineEnvOverride {
+  readonly note: string | null;
+}
+
+function findAutoCompactMachineEnvOverride(
+  variables: readonly { name: string; note: string | null }[] | undefined,
+): AutoCompactMachineEnvOverride | null {
+  if (!Array.isArray(variables)) return null;
+  const entry = variables.find((item) => item.name === AUTO_COMPACT_OVERRIDE_ENV);
+  if (!entry) return null;
+  const trimmedNote = typeof entry.note === "string" ? entry.note.trim() : "";
+  return { note: trimmedNote.length > 0 ? trimmedNote : null };
+}
+
+function AutoCompactEnvOverrideNotice() {
+  const sdk = useSdk();
+  const { values } = useSettings();
+  const [override, setOverride] = useState<AutoCompactMachineEnvOverride | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let requestSeq = 0;
+    const load = async () => {
+      const seq = ++requestSeq;
+      try {
+        const list = await sdk.system?.machineEnvironment?.();
+        if (!active || seq !== requestSeq) return;
+        setOverride(findAutoCompactMachineEnvOverride(list?.variables));
+      } catch {
+        if (!active || seq !== requestSeq) return;
+        setOverride(null);
+      }
+    };
+    void load();
+    const onFocus = () => {
+      void load();
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", onFocus);
+    }
+    return () => {
+      active = false;
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", onFocus);
+      }
+    };
+  }, [sdk]);
+
+  if (!override) return null;
+
+  const rawSetting = typeof values?.autoCompactOverride === "string" ? values.autoCompactOverride.trim() : "";
+  const shadowedPreset = rawSetting.length > 0 && rawSetting !== "default" ? rawSetting : null;
+
+  const containerClass = shadowedPreset
+    ? "space-y-1.5 rounded-md border border-amber-500/35 bg-amber-500/[0.06] p-3 text-xs text-foreground dark:border-amber-400/30 dark:bg-amber-400/[0.07]"
+    : "space-y-1.5 rounded-md border border-border bg-card p-3 text-xs text-foreground";
+  const badgeClass = shadowedPreset
+    ? "rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+    : "rounded border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground";
+
+  return (
+    <div className={containerClass} role={shadowedPreset ? "status" : undefined}>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-medium text-foreground">
+          <code className="rounded bg-muted px-1 py-0.5 text-[11px]">{AUTO_COMPACT_OVERRIDE_ENV}</code>{" "}
+          is set in BB machine env
+        </span>
+        <span className={badgeClass}>
+          {shadowedPreset ? `Overrides ${shadowedPreset}` : "Active"}
+        </span>
+      </div>
+      <p className="leading-relaxed text-muted-foreground">
+        {shadowedPreset
+          ? `Your global BB machine env entry takes precedence over the ${shadowedPreset} dropdown selection. BB stores machine env values as secrets and does not expose the raw value here.`
+          : "With Auto-compaction threshold on Default, threads inherit your global BB machine env entry. BB stores machine env values as secrets and does not expose the raw value here."}
+      </p>
+      {override.note && (
+        <p className="text-[11px] text-foreground/85">
+          Note: {override.note}
+        </p>
+      )}
+      <p className="text-[11px] text-muted-foreground">
+        {shadowedPreset
+          ? "To let the dropdown take effect, remove it in BB's Machine Environment settings or run "
+          : "To clear it, remove it in BB's Machine Environment settings or run "}
+        <code className="rounded bg-muted px-1 py-0.5 text-[10px]">
+          bb machine env unset {AUTO_COMPACT_OVERRIDE_ENV}
+        </code>
+        .
+      </p>
+    </div>
+  );
+}
+
 function BuiltinProviderSettingsSection() {
   const { query, status, isPending, isToggling, mutationError, setEnabled } =
     useBuiltinProviderCoexistence();
@@ -2805,6 +2902,11 @@ export default definePluginApp((app) => {
   app.slots.experimental_appOverlay?.({
     id: "builtin-provider-notice",
     component: BuiltinProviderNoticeOverlay,
+  });
+
+  app.slots.settingsSection?.({
+    id: "auto-compact-env-override",
+    component: AutoCompactEnvOverrideNotice,
   });
 
   app.slots.settingsSection?.({

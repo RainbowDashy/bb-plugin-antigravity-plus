@@ -190,7 +190,7 @@ Configure plugin settings under **Settings -> Installed plugins -> Antigravity P
 | `sandbox` | `false` | Passes `--sandbox` on new threads instead of inheriting your CLI default. |
 | `autoCompactOverride` | `"default"` | Sets `AGY_CLI_AUTO_COMPACT_OVERRIDE` as a percentage of the active model's context window (`30%` through `90%`; requires `agy 1.5.32+`, while older CLIs ignore it over ACP and use their default). `"default"` defers to `bb machine env`, shell env, or `agy`'s built-in threshold; an explicit `bb machine env` value still overrides this setting (supporting custom token counts such as `700K` or per-project overrides). Changing the effective threshold recycles idle proxied workers on the next turn with `requireRestore: true` without interrupting active turns or steers. |
 
-Below those six settings, the **Built-in Antigravity coexistence** section shows whether BB's built-in `acp-antigravity` provider is enabled alongside your open built-in thread count, with a one-click **Disable built-in** / **Re-enable built-in** button synchronized with BB's **Settings -> Providers**.
+Below those six settings, a read-only notice appears whenever `AGY_CLI_AUTO_COMPACT_OVERRIDE` is set in global `bb machine env` (showing its saved note without reading the secret value so you can spot when it overrides the dropdown), followed by the **Built-in Antigravity coexistence** section showing whether BB's built-in `acp-antigravity` provider is enabled alongside your open built-in thread count, with a one-click **Disable built-in** / **Re-enable built-in** button synchronized with BB's **Settings -> Providers**.
 
 ## Known limits and troubleshooting
 
