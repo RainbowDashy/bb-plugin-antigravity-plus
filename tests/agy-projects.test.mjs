@@ -66,14 +66,23 @@ test('findAgyProject matches readable projects past broken files and throws when
   );
   assert.deepEqual(readdirSync(projects).sort(), ['broken.json', 'project-app.json']);
 
-  // Non-ENOENT directory listing error (e.g. config/projects is a regular file -> ENOTDIR) must throw.
+  // Non-ENOENT directory listing error (e.g. config/projects is a regular file -> ENOTDIR) must throw with path.
   const badGemini = join(root, 'bad-gemini');
   mkdirSync(join(badGemini, 'config'), { recursive: true });
   writeFileSync(join(badGemini, 'config', 'projects'), 'not-a-directory');
   assert.throws(
     () => findAgyProject(badGemini, app, line => logs.push(line)),
-    /could not list Antigravity projects/,
+    err => /could not list Antigravity projects/i.test(String(err)) && String(err).includes(join(badGemini, 'config', 'projects')),
   );
+
+  // A vanished file (or dangling symlink) in config/projects is skipped without failing lookup.
+  if (process.platform !== 'win32') {
+    const cleanGemini = join(root, 'dangling-gemini');
+    const cleanProjects = join(cleanGemini, 'config', 'projects');
+    mkdirSync(cleanProjects, { recursive: true });
+    symlinkSync(join(cleanProjects, 'gone-target.json'), join(cleanProjects, 'dangling.json'));
+    assert.equal(findAgyProject(cleanGemini, folder('unmatched')), undefined);
+  }
 });
 
 test('findAgyProject compares real paths', { skip: process.platform === 'win32' }, t => {

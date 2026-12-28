@@ -855,6 +855,13 @@ export function readSwarmBoard(providerThreadId: string, options?: ReadSwarmBoar
   const membersRead = readBoundedJsonTextResult(join(swarmDir, "members.json"), maxBytes);
   const boardRead = readBoundedTailLinesResult(join(swarmDir, "board.jsonl"), maxBytes);
   const swarmRead = readBoundedJsonTextResult(join(swarmDir, "swarm.json"), maxBytes);
+  const primaryError = [membersRead, boardRead, swarmRead].find(
+    (read): read is { readonly ok: false; readonly reason: "error"; readonly detail?: string } =>
+      !read.ok && read.reason === "error",
+  );
+  if (primaryError) {
+    throw new Error(`Could not read swarm state: ${primaryError.detail ?? "I/O error"}`);
+  }
   const membersRaw = membersRead.ok ? parseJsonObject(membersRead.text) : null;
   const boardRaw = boardRead.ok ? boardRead.value : null;
   const swarmRaw = swarmRead.ok ? parseJsonObject(swarmRead.text) : null;
@@ -862,13 +869,6 @@ export function readSwarmBoard(providerThreadId: string, options?: ReadSwarmBoar
 
   const hasSwarmFiles = membersRaw !== null || boardRaw !== null || swarmRaw !== null;
   if (!hasSwarmFiles) {
-    const primaryError = [membersRead, boardRead, swarmRead].find(
-      (read): read is { readonly ok: false; readonly reason: "error"; readonly detail?: string } =>
-        !read.ok && read.reason === "error",
-    );
-    if (primaryError) {
-      throw new Error(`Could not read swarm state: ${primaryError.detail ?? "I/O error"}`);
-    }
     return emptySwarmBoardSnapshot(trimmedId);
   }
 

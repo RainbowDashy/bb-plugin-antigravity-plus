@@ -732,6 +732,19 @@ test("readSwarmBoard and readNewSwarmBoardMessages distinguish I/O errors from c
       chmodSync(boardPath, 0o600);
     }
 
+    // Partial primary read failure (members.json readable, board.jsonl locked) must also throw rather than returning empty messages.
+    writeFileSync(join(swarmDir, "members.json"), JSON.stringify({ title: "Live swarm", members: {} }));
+    chmodSync(boardPath, 0o000);
+    try {
+      assert.throws(
+        () => readSwarmBoard(VALID_ID, { appDataDir }),
+        err => /could not read swarm/i.test(String(err)) && !String(err).includes(appDataDir),
+        "partial primary-file I/O error must throw instead of replacing a live board with 0 messages",
+      );
+    } finally {
+      chmodSync(boardPath, 0o600);
+    }
+
     // Unreadable swarm directory must throw when opening primary files instead of publishing false absence.
     chmodSync(swarmDir, 0o000);
     try {
@@ -743,7 +756,7 @@ test("readSwarmBoard and readNewSwarmBoardMessages distinguish I/O errors from c
       chmodSync(swarmDir, 0o700);
     }
 
-    // Unreadable parent directory making statSync(swarmDir) fail with EACCES must also throw without leaking raw host paths.
+    // Unreadable parent directory making statSync(swarmDir) / statSync(boardPath) fail with EACCES must throw / mark readable=false without leaking raw host paths.
     const sysGenDir = join(appDataDir, "brain", VALID_ID, ".system_generated");
     chmodSync(sysGenDir, 0o000);
     try {
@@ -751,6 +764,8 @@ test("readSwarmBoard and readNewSwarmBoardMessages distinguish I/O errors from c
         () => readSwarmBoard(VALID_ID, { appDataDir }),
         err => /could not access swarm directory/i.test(String(err)) && !String(err).includes(appDataDir),
       );
+      const statErrInc = readNewSwarmBoardMessages(VALID_ID, 0, { appDataDir });
+      assert.equal(statErrInc.readable, false, "statSync EACCES on board.jsonl must report readable=false");
     } finally {
       chmodSync(sysGenDir, 0o700);
     }
