@@ -4001,6 +4001,193 @@ test('coordinator stages guarded restore on mid-thread autoCompactOverride chang
     },
   }, dir), undefined);
   assert.equal(existsSync(pendingPath('thr_shadow')), false, 'changing a dropdown shadowed by bb machine env must not stage a rebuild');
+
+  // 7. After a failed guarded rebuild, reverting to the prior value STILL stages requireRestore until a turn succeeds.
+  assert.equal(coord.handleInboundRequest({
+    id: 9,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_compact',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_compact' },
+        instructions: 'Try 60%.',
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '60%' }) },
+      },
+    },
+  }, dir), undefined);
+  coord.processStdoutMessage({ id: 9, error: { code: -32000, message: 'restore failed' } });
+  rmSync(pendingPath('thr_compact'), { force: true });
+  assert.equal(coord.handleInboundRequest({
+    id: 10,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_compact',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_compact' },
+        instructions: 'Reverted to 80%.',
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+      },
+    },
+  }, dir), undefined);
+  assert.equal(
+    JSON.parse(readFileSync(pendingPath('thr_compact'), 'utf8')).requireRestore,
+    true,
+    'reverting after a failed guarded rebuild must keep requireRestore armed',
+  );
+  coord.processStdoutMessage({ id: 10, result: { turnId: 't-recovered' } });
+  rmSync(pendingPath('thr_compact'), { force: true });
+  assert.equal(coord.handleInboundRequest({
+    id: 11,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_compact',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_compact' },
+        instructions: 'Steady after recovery.',
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+      },
+    },
+  }, dir), undefined);
+  assert.equal(existsSync(pendingPath('thr_compact')), false, 'restoreRequired must clear once a turn succeeds');
+
+  // 8. Threads started WITHOUT caller envVars still stage guarded rebuild when host stamps exist.
+  assert.equal(coord.handleInboundRequest({
+    id: 12,
+    method: 'thread/start',
+    params: {
+      threadId: 'thr_no_caller_env',
+      options: {
+        instructions: 'Host-only rules.',
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({}) },
+      },
+    },
+  }, dir), undefined);
+  coord.processStdoutMessage({ id: 12, result: { providerThreadId: 'sess-no-env' } });
+  assert.equal(coord.handleInboundRequest({
+    id: 13,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_no_caller_env',
+      options: {
+        instructions: 'Host-only rules v2.',
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '70%' }) },
+      },
+    },
+  }, dir), undefined);
+  assert.equal(
+    JSON.parse(readFileSync(pendingPath('thr_no_caller_env'), 'utf8')).requireRestore,
+    true,
+    'thread without caller envVars must still stage requireRestore when host auth/worker stamps trigger bridge env reconciliation',
+  );
+
+  // 9. thread/resume and thread/fork track initial compactOverride (no false staging on steady state; stages on change).
+  for (const [baseId, method, threadId] of [[14, 'thread/resume', 'thr_resumed_cmp'], [17, 'thread/fork', 'thr_forked_cmp']]) {
+    assert.equal(coord.handleInboundRequest({
+      id: baseId,
+      method,
+      params: {
+        threadId,
+        options: {
+          envVars: { BB_THREAD_ID: threadId },
+          instructions: 'Initial.',
+          providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+        },
+      },
+    }, dir), undefined);
+    coord.processStdoutMessage({ id: baseId, result: { providerThreadId: `sess-${threadId}` } });
+    rmSync(pendingPath(threadId), { force: true });
+    assert.equal(coord.handleInboundRequest({
+      id: baseId + 1,
+      method: 'turn/start',
+      params: {
+        threadId,
+        options: {
+          envVars: { BB_THREAD_ID: threadId },
+          instructions: 'Same 80%.',
+          providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+        },
+      },
+    }, dir), undefined);
+    assert.equal(existsSync(pendingPath(threadId)), false, `${method} must record initial compactOverride so steady-state turns do not stage`);
+    assert.equal(coord.handleInboundRequest({
+      id: baseId + 2,
+      method: 'turn/start',
+      params: {
+        threadId,
+        options: {
+          envVars: { BB_THREAD_ID: threadId },
+          instructions: 'Changed to 50%.',
+          providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '50%' }) },
+        },
+      },
+    }, dir), undefined);
+    assert.equal(JSON.parse(readFileSync(pendingPath(threadId), 'utf8')).requireRestore, true, `${method} thread must stage when compactOverride changes`);
+  }
+
+  // 10. Unproxied (BB_AGY_ACP_PROXY=0) dropdown change degrades safely by pinning launchSpec.env; explicit caller envVars advances state.
+  const directSpec = env => ({
+    displayName: 'Antigravity',
+    command: '/usr/local/bin/agy',
+    args: ['acp'],
+    env: { ...env },
+  });
+  assert.equal(coord.handleInboundRequest({
+    id: 20,
+    method: 'thread/start',
+    params: {
+      threadId: 'thr_unproxied_cmp',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_unproxied_cmp', BB_AGY_ACP_PROXY: '0' },
+        providerOptions: { acpLaunchSpec: directSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+      },
+    },
+  }, dir), undefined);
+  coord.processStdoutMessage({ id: 20, result: { providerThreadId: 'sess-unproxied' } });
+  const unproxiedDropdown = {
+    id: 21,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_unproxied_cmp',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_unproxied_cmp', BB_AGY_ACP_PROXY: '0' },
+        providerOptions: { acpLaunchSpec: directSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '40%' }) },
+      },
+    },
+  };
+  assert.equal(coord.handleInboundRequest(unproxiedDropdown, dir), undefined);
+  assert.equal(
+    unproxiedDropdown.params.options.providerOptions.acpLaunchSpec.env.AGY_CLI_AUTO_COMPACT_OVERRIDE,
+    '80%',
+    'unproxied dropdown change must pin launchSpec.env to prior value instead of triggering an unguarded rebuild',
+  );
+  // Explicit bb machine env on an unstageable proxied thread records the new override so subsequent turns stay aligned.
+  const unstageableCallerEnv = {
+    id: 22,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_shadow',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_shadow', AGY_CLI_AUTO_COMPACT_OVERRIDE: '900K' },
+        instructions: 'z'.repeat(4 * 1024 * 1024),
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '60%' }) },
+      },
+    },
+  };
+  assert.equal(coord.handleInboundRequest(unstageableCallerEnv, dir), undefined);
+  coord.processStdoutMessage({ id: 22, result: { turnId: 't-caller-900k' } });
+  assert.equal(coord.handleInboundRequest({
+    id: 23,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_shadow',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_shadow', AGY_CLI_AUTO_COMPACT_OVERRIDE: '900K' },
+        instructions: 'Short rules now.',
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '60%' }) },
+      },
+    },
+  }, dir), undefined);
+  assert.equal(existsSync(pendingPath('thr_shadow')), false, 'accepted caller envVars override must advance tracked state so steady-state turns do not re-stage');
 });
 
 test('real host bridge forwards autoCompactOverride, lets bb machine env override it, rebuilds guardedly on change, and pins turn/steer', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
@@ -4165,6 +4352,7 @@ test('real host bridge forwards autoCompactOverride, lets bb machine env overrid
         });
         assert.ok(rebuilt.error, 'failed session/resume during compaction-setting rebuild must fail closed instead of opening a fresh session');
         assert.match(rebuilt.error.message, /Refusing to start an empty session/i);
+        assert.doesNotMatch(rebuilt.error.message, /after auth reload/i, 'refusal message must not falsely blame auth reload');
         assert.equal(failLaunches().length, 2);
 
         // Retrying after the failed restore must still guard against empty-session fallback (live state did not advance).
@@ -4181,6 +4369,57 @@ test('real host bridge forwards autoCompactOverride, lets bb machine env overrid
         assert.ok(retried.error, 'retry after failed restore must still fail closed');
         assert.match(retried.error.message, /Refusing to start an empty session/i);
         assert.equal(failLaunches().length, 3);
+
+        // Reverting back to default after a failed rebuild must ALSO still refuse empty-session fallback (P2 restoreRequired).
+        const reverted = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_cmpb222224',
+          input: [{ type: 'text', text: 'reverted to default after failed rebuild' }],
+          options: {
+            ...withCompactSpec(base, undefined),
+            envVars: { BB_THREAD_ID: 'thr_compact_fail_restore' },
+          },
+        });
+        assert.ok(reverted.error, 'reverting setting back to default after failed rebuild must still fail closed');
+        assert.match(reverted.error.message, /Refusing to start an empty session/i);
+        assert.equal(failLaunches().length, 4);
+      },
+    );
+  }
+
+  // Part 2b: Unproxied (BB_AGY_ACP_PROXY=0) dropdown change degrades safely without rebuilding unguarded.
+  {
+    const { root: unpRoot, env: unpEnv, launches: unpLaunches } = setupFakeAgy(t, agent);
+    const cleanUnpEnv = { ...unpEnv };
+    delete cleanUnpEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+    await withHost(
+      { ...cleanUnpEnv, BB_AGY_ACP_PROXY: '0', AGY_TEST_FAIL_RESUME: '1' },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(unpRoot, 'thr_compact_unproxied');
+        const started = await call('thread/start', {
+          ...base,
+          options: {
+            ...withCompactSpec(base, undefined),
+            envVars: { BB_THREAD_ID: 'thr_compact_unproxied', BB_AGY_ACP_PROXY: '0' },
+          },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+        const from = messages.length;
+        const turn = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_cmpe222222',
+          input: [{ type: 'text', text: 'dropdown 80% without proxy' }],
+          options: {
+            ...withCompactSpec(base, '80%'),
+            envVars: { BB_THREAD_ID: 'thr_compact_unproxied', BB_AGY_ACP_PROXY: '0' },
+          },
+        });
+        assert.ok(turn.result, JSON.stringify(turn));
+        await waitFor(m => messages.indexOf(m) >= from && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+        assert.equal(unpLaunches().length, 1, 'unproxied dropdown change must keep the active worker instead of rebuilding unguarded');
       },
     );
   }

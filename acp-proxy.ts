@@ -522,6 +522,7 @@ interface LiveThreadState {
   recoveryState: ExecutorRecoveryState;
   workerState: string | undefined;
   compactOverride: string | undefined;
+  restoreRequired: boolean;
   callerHadEnvVars: boolean;
   proxied: boolean;
   appDataDir: string | undefined;
@@ -570,7 +571,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
   const liveThreads = new Map<string, LiveThreadState>();
   // Bounded baseline retained across thread/stop so released threads still detect auth changes on thread/resume.
   const releasedThreads = new BoundedMap<string, ReleasedThreadBaseline>(MAX_TRACKED_AUTH_THREADS);
-  const pendingAuthByRequestId = new Map<string | number, { threadId: string; state: LiveThreadState }>();
+  const pendingAuthByRequestId = new Map<string | number, { threadId: string; state: LiveThreadState; guardedRebuild?: boolean }>();
 
   function clearPendingAuth(threadId: string): void {
     for (const [requestId, pending] of pendingAuthByRequestId) {
@@ -666,6 +667,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           recoveryState: "idle",
           workerState,
           compactOverride,
+          restoreRequired: false,
           callerHadEnvVars,
           proxied: isProxyActiveForRequest(record),
           appDataDir,
@@ -694,7 +696,8 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           hostAuthState !== undefined &&
           released !== undefined &&
           hostAuthState !== released.hostAuthState;
-        const requireRestore = method === "thread/resume" && (manualEpoch !== undefined || autoAuthChanged);
+        const requireRestore = method === "thread/resume" &&
+          (manualEpoch !== undefined || autoAuthChanged || liveThreads.get(threadId)?.restoreRequired === true);
         if (!stageForThread(record, threadId, stateDir, requireRestore)) {
           return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
         }
@@ -708,6 +711,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           recoveryState: "idle",
           workerState,
           compactOverride,
+          restoreRequired: false,
           callerHadEnvVars,
           proxied: isProxyActiveForRequest(record),
           appDataDir,
@@ -753,6 +757,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
                 recoveryState: "idle",
                 workerState,
                 compactOverride: observedCompactOverride,
+                restoreRequired: false,
                 callerHadEnvVars: hasCallerEnv,
                 proxied: isProxyActiveForRequest(record),
                 appDataDir,
@@ -781,9 +786,9 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         const compactOverrideChanged = bridgeReconcilesEnv && observedCompactOverride !== live.compactOverride;
         const callerSetCompactOverride = readOwnEnvValue(envVars, AUTO_COMPACT_OVERRIDE_ENV_KEY).present;
 
-        const recordPendingNextState = (nextState: LiveThreadState): void => {
+        const recordPendingNextState = (nextState: LiveThreadState, guardedRebuild = false): void => {
           if (reqId !== undefined) {
-            pendingAuthByRequestId.set(reqId, { threadId, state: nextState });
+            pendingAuthByRequestId.set(reqId, { threadId, state: nextState, guardedRebuild });
           } else {
             liveThreads.set(threadId, nextState);
             releasedThreads.delete(threadId);
@@ -802,6 +807,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
             recoveryState: nextRecoveryState,
             workerState: nextWorkerState,
             compactOverride: nextCompactOverride,
+            restoreRequired: false,
             callerHadEnvVars: live.callerHadEnvVars,
             proxied: live.proxied,
             appDataDir: live.appDataDir,
@@ -811,29 +817,29 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
 
         const nextCompactOverride = bridgeReconcilesEnv ? observedCompactOverride : live.compactOverride;
 
-        if (authChanged) {
+        if (authChanged || live.restoreRequired) {
           if (!live.proxied) {
             return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_DIRECT_WORKER_UNSUPPORTED } : undefined;
           }
           if (!stageForThread(record, threadId, stateDir, true, live.dynamicTools)) {
             return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
           }
-          recordPendingNextState(stageAndBuildNextState(nextCompactOverride));
+          recordPendingNextState(stageAndBuildNextState(nextCompactOverride), true);
           return undefined;
         }
         if ((binaryChanged || recoveryRequested || compactOverrideChanged) && live.proxied) {
           if (stageForThread(record, threadId, stateDir, true, live.dynamicTools)) {
-            recordPendingNextState(stageAndBuildNextState(nextCompactOverride));
+            recordPendingNextState(stageAndBuildNextState(nextCompactOverride), true);
             return undefined;
           }
-          // Degrade safely without an unguarded rebuild when staging fails on a settings-only compaction change.
-          if (compactOverrideChanged && !callerSetCompactOverride) {
-            restoreLaunchSpecCompactOverride(record, live.compactOverride);
-          }
+        }
+        // Degrade safely without an unguarded rebuild when unproxied or unstageable on a settings-only compaction change.
+        if (compactOverrideChanged && !callerSetCompactOverride) {
+          restoreLaunchSpecCompactOverride(record, live.compactOverride);
         }
         writeHostWorkerEnv(record, effectiveHostAuthState, live.workerState, !live.callerHadEnvVars);
-        if (compactOverrideChanged && (!live.proxied || callerSetCompactOverride)) {
-          recordPendingNextState({ ...live, compactOverride: observedCompactOverride });
+        if (compactOverrideChanged && callerSetCompactOverride) {
+          recordPendingNextState({ ...live, compactOverride: observedCompactOverride }, false);
         }
       }
       return undefined;
@@ -878,6 +884,11 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
       if (!record.error) {
         liveThreads.set(pending.threadId, pending.state);
         releasedThreads.delete(pending.threadId);
+      } else if (pending.guardedRebuild) {
+        // A failed guarded rebuild can leave the thread in BB's unrestoredThreads queue; keep
+        // requireRestore active on the next turn even if the user reverts the setting back.
+        const live = liveThreads.get(pending.threadId);
+        if (live) live.restoreRequired = true;
       }
     },
   };
@@ -1103,15 +1114,15 @@ export class AgyAcpProxy {
         case "session/new":
           if (this.requireRestore || this.projectFailedMessage !== undefined) {
             const detail = this.projectFailedMessage ?? this.restoreFailedMessage ?? "session restore did not succeed";
-            const [cause, advice] = this.requireRestore
-              ? [" after auth reload", "Retry or switch back to the original account."]
-              : ["", "Retry."];
+            const advice = this.requireRestore
+              ? "Retry, or if you switched accounts, sign back in with the original account."
+              : "Retry.";
             this.options.toClient(JSON.stringify({
               jsonrpc: "2.0",
               id: message.id,
               error: {
                 code: -32000,
-                message: `Could not restore the existing Antigravity conversation${cause} (${detail}). Refusing to start an empty session so your history is preserved. ${advice}`,
+                message: `Could not restore the existing Antigravity conversation (${detail}). Refusing to start an empty session so your history is preserved. ${advice}`,
               },
             }));
             return;
