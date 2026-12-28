@@ -4312,6 +4312,60 @@ test('coordinator stages guarded restore on mid-thread autoCompactOverride chang
     coord.processStdoutMessage({ id: baseId + 4, result: { providerThreadId: `sess-${threadId}` } });
     rmSync(pendingPath(threadId), { force: true });
   }
+
+  // 13. Armed restoreRequired survives thread/stop -> thread/resume even when hostAuthState is undefined.
+  const noAuthCoord = createSessionInstructionsCoordinator({
+    resolveAppDataDir: () => dir,
+    readAuthStateStamp: () => undefined,
+    readBinaryStamp: () => 'bin:1:1:10',
+  });
+  assert.equal(noAuthCoord.handleInboundRequest({
+    id: 50,
+    method: 'thread/start',
+    params: {
+      threadId: 'thr_armed_no_auth_stamp',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_armed_no_auth_stamp' },
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({}) },
+      },
+    },
+  }, dir), undefined);
+  noAuthCoord.processStdoutMessage({ id: 50, result: { providerThreadId: 'sess-no-auth-stamp' } });
+  assert.equal(noAuthCoord.handleInboundRequest({
+    id: 51,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_armed_no_auth_stamp',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_armed_no_auth_stamp' },
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+      },
+    },
+  }, dir), undefined);
+  noAuthCoord.processStdoutMessage({ id: 51, error: { code: -32000, message: 'restore failed' } });
+  rmSync(pendingPath('thr_armed_no_auth_stamp'), { force: true });
+  assert.equal(noAuthCoord.handleInboundRequest({
+    id: 52,
+    method: 'thread/stop',
+    params: { threadId: 'thr_armed_no_auth_stamp' },
+  }, dir), undefined);
+  assert.equal(noAuthCoord.handleInboundRequest({
+    id: 53,
+    method: 'thread/resume',
+    params: {
+      threadId: 'thr_armed_no_auth_stamp',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_armed_no_auth_stamp' },
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({}) },
+      },
+    },
+  }, dir), undefined);
+  assert.equal(
+    JSON.parse(readFileSync(pendingPath('thr_armed_no_auth_stamp'), 'utf8')).requireRestore,
+    true,
+    'armed restoreRequired must survive thread/stop -> thread/resume even when hostAuthState is undefined',
+  );
+  rmSync(pendingPath('thr_armed_no_auth_stamp'), { force: true });
 });
 
 test('real host bridge forwards autoCompactOverride, lets bb machine env override it, rebuilds guardedly on change, and pins turn/steer', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {

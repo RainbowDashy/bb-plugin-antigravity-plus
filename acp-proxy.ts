@@ -337,6 +337,9 @@ function consumePendingLaunch(
           atomicWriteFile(file, nextSerialized);
           keepFile = true;
         } catch {
+          // Keep the existing pending file on disk so a second spawn still fails closed until
+          // an accepted turn or new stage removes or replaces it.
+          keepFile = true;
           log("could not update remaining restore count for pending launch state");
         }
       }
