@@ -4584,11 +4584,15 @@ test('proxy advertises _meta.steering.supported, translates _session/steering in
     p.fromClient(line({ id: 32, method: '_session/steering', params: { sessionId: 's3', prompt: [{ type: 'text', text: 'steer 2' }] } }));
     p.fromClient(line({ method: 'session/cancel', params: { sessionId: 's3' } }));
     assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 32, result: { outcome: 'refused' } });
-    p.fromAgent(line({ id: 30, result: { stopReason: 'cancelled' } }));
+    p.fromAgent(line({ id: 30, result: { stopReason: 'cancelled', usage: { totalTokens: 100, inputTokens: 70, outputTokens: 20, thoughtTokens: 10 } } }));
     assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 31, result: { outcome: 'refused' } });
     assert.equal(toClient.some(m => m.id === 30), false, 'P1 must wait for in-flight cancelled steer S1 to unwind');
     p.fromAgent(line({ id: s1.id, error: { code: -32000, message: 'cancelled' } }));
-    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 30, result: { stopReason: 'cancelled' } });
+    assert.deepEqual(toClient.at(-1), {
+      jsonrpc: '2.0',
+      id: 30,
+      result: { stopReason: 'cancelled', usage: { totalTokens: 100, inputTokens: 70, outputTokens: 20, thoughtTokens: 10 } },
+    });
   }
 
   // 6. session/close refuses open steer and swallows late agent reply to internal steer id.

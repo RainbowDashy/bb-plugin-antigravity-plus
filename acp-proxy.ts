@@ -1379,8 +1379,8 @@ export class AgyAcpProxy {
     if (message.error) {
       if (turn.cancelledFallbackResponse) {
         const fallback = turn.cancelledFallbackResponse;
-        const mergedUsage = mergePromptUsage(turn.accumulatedUsage, fallback.result?.usage);
-        const result = mergedUsage !== undefined ? { ...fallback.result, usage: mergedUsage } : fallback.result;
+        // `turn.accumulatedUsage` already includes `fallback.result.usage` from when the cancelled prompt settled.
+        const result = turn.accumulatedUsage !== undefined ? { ...fallback.result, usage: turn.accumulatedUsage } : fallback.result;
         this.options.toClient(JSON.stringify({ ...fallback, id: turn.clientPromptId, result }));
         return;
       }
