@@ -4188,6 +4188,130 @@ test('coordinator stages guarded restore on mid-thread autoCompactOverride chang
     },
   }, dir), undefined);
   assert.equal(existsSync(pendingPath('thr_shadow')), false, 'accepted caller envVars override must advance tracked state so steady-state turns do not re-stage');
+
+  // 11. Armed recovery turn stages remainingRestores=2, cleans up leftover pending file on accept, and uses non-auth wording when unstageable (P3-1, P3-4).
+  assert.equal(coord.handleInboundRequest({
+    id: 24,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_compact',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_compact' },
+        instructions: 'Try 40%.',
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '40%' }) },
+      },
+    },
+  }, dir), undefined);
+  coord.processStdoutMessage({ id: 24, error: { code: -32000, message: 'restore failed' } });
+  rmSync(pendingPath('thr_compact'), { force: true });
+
+  // Unstageable recovery turn (oversized instructions) on a non-auth armed thread must fail closed with non-auth restore wording.
+  const armedUnstageableErr = coord.handleInboundRequest({
+    id: 25,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_compact',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_compact' },
+        instructions: 'q'.repeat(4 * 1024 * 1024),
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+      },
+    },
+  }, dir);
+  assert.ok(armedUnstageableErr, 'unstageable armed recovery turn must fail closed');
+  assert.match(armedUnstageableErr.message, /Cannot safely restore the Antigravity conversation/i);
+  assert.doesNotMatch(armedUnstageableErr.message, /reload Antigravity auth/i);
+
+  // Stageable recovery turn writes remainingRestores=2 and cleans up the pending file when accepted without consuming both.
+  assert.equal(coord.handleInboundRequest({
+    id: 26,
+    method: 'turn/start',
+    params: {
+      threadId: 'thr_compact',
+      options: {
+        envVars: { BB_THREAD_ID: 'thr_compact' },
+        instructions: 'Recovering.',
+        providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+      },
+    },
+  }, dir), undefined);
+  const recoveryPending = JSON.parse(readFileSync(pendingPath('thr_compact'), 'utf8'));
+  assert.equal(recoveryPending.requireRestore, true);
+  assert.equal(recoveryPending.remainingRestores, 2);
+  coord.processStdoutMessage({ id: 26, result: { turnId: 't-recovered-cleanup' } });
+  assert.equal(existsSync(pendingPath('thr_compact')), false, 'accepted guarded recovery turn must clean up any unconsumed second-spawn pending file');
+
+  // 12. Direct thread/resume while armed AND thread/stop -> thread/resume while armed both keep requireRestore armed (P3-2, P3-3, P3-4).
+  for (const [baseId, threadId, stopFirst] of [[30, 'thr_armed_direct_resume', false], [40, 'thr_armed_stop_resume', true]]) {
+    assert.equal(coord.handleInboundRequest({
+      id: baseId,
+      method: 'thread/start',
+      params: {
+        threadId,
+        options: {
+          envVars: { BB_THREAD_ID: threadId },
+          providerOptions: { acpLaunchSpec: makeWrappedSpec({}) },
+        },
+      },
+    }, dir), undefined);
+    coord.processStdoutMessage({ id: baseId, result: { providerThreadId: `sess-${threadId}` } });
+    assert.equal(coord.handleInboundRequest({
+      id: baseId + 1,
+      method: 'turn/start',
+      params: {
+        threadId,
+        options: {
+          envVars: { BB_THREAD_ID: threadId },
+          providerOptions: { acpLaunchSpec: makeWrappedSpec({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' }) },
+        },
+      },
+    }, dir), undefined);
+    coord.processStdoutMessage({ id: baseId + 1, error: { code: -32000, message: 'restore failed' } });
+    rmSync(pendingPath(threadId), { force: true });
+    if (stopFirst) {
+      assert.equal(coord.handleInboundRequest({
+        id: baseId + 2,
+        method: 'thread/stop',
+        params: { threadId },
+      }, dir), undefined);
+    }
+    // Unproxied resume while armed must fail closed with non-auth restore wording.
+    const unproxiedResumeErr = coord.handleInboundRequest({
+      id: baseId + 3,
+      method: 'thread/resume',
+      params: {
+        threadId,
+        options: {
+          envVars: { BB_THREAD_ID: threadId, BB_AGY_ACP_PROXY: '0' },
+          providerOptions: { acpLaunchSpec: directSpec({}) },
+        },
+      },
+    }, dir);
+    assert.ok(unproxiedResumeErr, `${threadId}: unproxied resume while armed must fail closed`);
+    assert.match(unproxiedResumeErr.message, /Cannot safely restore the Antigravity conversation/i);
+    assert.doesNotMatch(unproxiedResumeErr.message, /reload Antigravity auth/i);
+
+    // Proxied resume while armed stages requireRestore=true.
+    assert.equal(coord.handleInboundRequest({
+      id: baseId + 4,
+      method: 'thread/resume',
+      params: {
+        threadId,
+        options: {
+          envVars: { BB_THREAD_ID: threadId },
+          instructions: 'Resume rules.',
+          providerOptions: { acpLaunchSpec: makeWrappedSpec({}) },
+        },
+      },
+    }, dir), undefined);
+    assert.equal(
+      JSON.parse(readFileSync(pendingPath(threadId), 'utf8')).requireRestore,
+      true,
+      `${threadId}: thread/resume while armed must stage requireRestore=true`,
+    );
+    coord.processStdoutMessage({ id: baseId + 4, result: { providerThreadId: `sess-${threadId}` } });
+    rmSync(pendingPath(threadId), { force: true });
+  }
 });
 
 test('real host bridge forwards autoCompactOverride, lets bb machine env override it, rebuilds guardedly on change, and pins turn/steer', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
@@ -4384,6 +4508,115 @@ test('real host bridge forwards autoCompactOverride, lets bb machine env overrid
         assert.ok(reverted.error, 'reverting setting back to default after failed rebuild must still fail closed');
         assert.match(reverted.error.message, /Refusing to start an empty session/i);
         assert.equal(failLaunches().length, 4);
+
+        // Direct thread/resume while armed (without thread/stop) must still refuse empty-session fallback (P3-3).
+        const directResume = await call('thread/resume', {
+          ...base,
+          providerThreadId: sessionId,
+          options: {
+            ...withCompactSpec(base, undefined),
+            envVars: { BB_THREAD_ID: 'thr_compact_fail_restore' },
+          },
+        });
+        assert.ok(directResume.error, 'direct thread/resume while armed must fail closed instead of opening a fresh session');
+        assert.match(directResume.error.message, /Refusing to start an empty session/i);
+
+        // thread/stop followed by thread/resume while armed must STILL refuse empty-session fallback (P3-2).
+        const stopped = await call('thread/stop', {
+          threadId: 'thr_compact_fail_restore',
+          providerThreadId: sessionId,
+          intent: 'release',
+          activeTurnId: null,
+        });
+        assert.equal(stopped.result?.ok, true, JSON.stringify(stopped));
+        const resumeAfterStop = await call('thread/resume', {
+          ...base,
+          providerThreadId: sessionId,
+          options: {
+            ...withCompactSpec(base, undefined),
+            envVars: { BB_THREAD_ID: 'thr_compact_fail_restore' },
+          },
+        });
+        assert.ok(resumeAfterStop.error, 'thread/resume after thread/stop while armed must still fail closed');
+        assert.match(resumeAfterStop.error.message, /Refusing to start an empty session/i);
+      },
+    );
+  }
+
+  // Part 2a: Two-spawn recovery guard (P3-1): when restoreUnrestoredThread succeeds (spawn 3) and
+  // reconcileExecutionSettings spawns a second worker for a reverted/changed value that fails resume (spawn 4),
+  // remainingRestores=2 keeps requireRestore active on spawn 4 and prevents session/new fallback.
+  {
+    const { root: twoRoot, env: twoEnv, launches: twoLaunches } = setupFakeAgy(t, agent);
+    const cleanTwoEnv = { ...twoEnv };
+    delete cleanTwoEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+    const twoRecord = join(twoRoot, 'two-spawn-record.jsonl');
+    const readTwo = () => readFileSync(twoRecord, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    await withHost(
+      { ...cleanTwoEnv, AGY_TEST_FAIL_RESUME_SPAWNS: '2,4', RECORD_FILE: twoRecord },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(twoRoot, 'thr_compact_two_spawn');
+        const started = await call('thread/start', {
+          ...base,
+          options: {
+            ...withCompactSpec(base, undefined),
+            envVars: { BB_THREAD_ID: 'thr_compact_two_spawn' },
+          },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+
+        // Spawn 2 (apply 80%) fails session/resume -> refused and thread enters unrestoredThreads.
+        const failedApply = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_cmpf222222',
+          input: [{ type: 'text', text: 'apply 80% fails' }],
+          options: {
+            ...withCompactSpec(base, '80%'),
+            envVars: { BB_THREAD_ID: 'thr_compact_two_spawn' },
+          },
+        });
+        assert.ok(failedApply.error);
+        assert.match(failedApply.error.message, /Refusing to start an empty session/i);
+        assert.equal(twoLaunches().length, 2);
+
+        // Revert to default: spawn 3 restores unrestoredThreads (80%), then spawn 4 rebuilds for default and fails resume.
+        // Spawn 4 must STILL refuse session/new fallback instead of starting an empty session.
+        const failedSecondSpawn = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_cmpf222223',
+          input: [{ type: 'text', text: 'revert to default, spawn 4 fails' }],
+          options: {
+            ...withCompactSpec(base, undefined),
+            envVars: { BB_THREAD_ID: 'thr_compact_two_spawn' },
+          },
+        });
+        assert.ok(failedSecondSpawn.error, 'second spawn during recovery turn must still fail closed when its resume fails');
+        assert.match(failedSecondSpawn.error.message, /Refusing to start an empty session/i);
+        assert.equal(twoLaunches().length, 4);
+        assert.equal(
+          readTwo().filter(m => m.method === 'session/new').length,
+          1,
+          'no fresh session/new may reach agy across the two-spawn recovery failure',
+        );
+
+        // Subsequent recovery turn (spawn 5) succeeds cleanly without creating a second session/new.
+        const from = messages.length;
+        const recovered = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_cmpf222224',
+          input: [{ type: 'text', text: 'now resume succeeds' }],
+          options: {
+            ...withCompactSpec(base, undefined),
+            envVars: { BB_THREAD_ID: 'thr_compact_two_spawn' },
+          },
+        });
+        assert.ok(recovered.result, JSON.stringify(recovered));
+        await waitFor(m => messages.indexOf(m) >= from && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+        assert.equal(readTwo().filter(m => m.method === 'session/new').length, 1);
       },
     );
   }

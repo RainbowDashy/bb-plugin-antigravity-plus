@@ -271,6 +271,7 @@ const pendingLaunchSchema = z.object({
   version: z.literal(1),
   instructions: z.string().optional(),
   requireRestore: z.boolean().optional(),
+  remainingRestores: z.number().int().min(1).max(2).optional(),
 });
 type PendingLaunchRecord = Omit<z.infer<typeof pendingLaunchSchema>, "version">;
 
@@ -320,14 +321,34 @@ function consumePendingLaunch(
     try { unlinkSync(file); } catch { /* Best effort. */ }
     return { requireRestore: true };
   }
+  let keepFile = false;
   try {
-    const { instructions, requireRestore } = pendingLaunchSchema.parse(JSON.parse(read.content));
-    return { instructions: instructions?.trim() ? instructions : undefined, requireRestore };
+    const { instructions, requireRestore, remainingRestores } = pendingLaunchSchema.parse(JSON.parse(read.content));
+    const normalizedInstructions = instructions?.trim() ? instructions : undefined;
+    if (remainingRestores !== undefined && remainingRestores > 1) {
+      const nextSerialized = serializeBoundedInstructionRecord({
+        version: 1,
+        ...(normalizedInstructions !== undefined ? { instructions: normalizedInstructions } : {}),
+        ...(requireRestore ? { requireRestore: true } : {}),
+        remainingRestores: remainingRestores - 1,
+      });
+      if (nextSerialized !== null) {
+        try {
+          atomicWriteFile(file, nextSerialized);
+          keepFile = true;
+        } catch {
+          log("could not update remaining restore count for pending launch state");
+        }
+      }
+    }
+    return { instructions: normalizedInstructions, requireRestore };
   } catch {
     log("could not read pending launch state; requiring session restore");
     return { requireRestore: true };
   } finally {
-    try { unlinkSync(file); } catch { /* Best effort. */ }
+    if (!keepFile) {
+      try { unlinkSync(file); } catch { /* Best effort. */ }
+    }
   }
 }
 
@@ -494,6 +515,10 @@ const AUTH_RELOAD_GUARD_UNAVAILABLE =
   "Cannot safely reload Antigravity auth without the ACP proxy restore guard. Re-enable the ACP proxy (unset BB_AGY_ACP_PROXY=0) and ensure the plugin artifact and state directory are available, then retry.";
 const AUTH_RELOAD_DIRECT_WORKER_UNSUPPORTED =
   "Cannot safely reload Antigravity auth in place on a session launched without the ACP proxy wrapper. Stop the thread (`bb thread stop`) with the ACP proxy enabled so the next turn resumes through the restore guard.";
+const RESTORE_GUARD_UNAVAILABLE =
+  "Cannot safely restore the Antigravity conversation without the ACP proxy restore guard. Re-enable the ACP proxy (unset BB_AGY_ACP_PROXY=0) and ensure the plugin artifact and state directory are available, then retry.";
+const RESTORE_GUARD_DIRECT_WORKER_UNSUPPORTED =
+  "Cannot safely restore the Antigravity conversation in place on a session launched without the ACP proxy wrapper. Stop the thread (`bb thread stop`) with the ACP proxy enabled so the next turn resumes through the restore guard.";
 
 export interface SessionCoordinatorError {
   id: string | number;
@@ -530,8 +555,9 @@ interface LiveThreadState {
 }
 
 interface ReleasedThreadBaseline {
-  hostAuthState: string;
+  hostAuthState?: string;
   appDataDir: string | undefined;
+  restoreRequired?: boolean;
 }
 
 function syncSteerAuthEnv(envVars: unknown, live: LiveThreadState): void {
@@ -569,9 +595,12 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
   let configuredSkillRoots: ConfiguredSkillRoot[] | undefined;
   // Unbounded for loaded workers (deleted on thread/stop and thread/discard, or replaced on a new start/resume).
   const liveThreads = new Map<string, LiveThreadState>();
-  // Bounded baseline retained across thread/stop so released threads still detect auth changes on thread/resume.
+  // Bounded baseline retained across thread/stop so released threads still detect auth changes and pending restores on thread/resume.
   const releasedThreads = new BoundedMap<string, ReleasedThreadBaseline>(MAX_TRACKED_AUTH_THREADS);
-  const pendingAuthByRequestId = new Map<string | number, { threadId: string; state: LiveThreadState; guardedRebuild?: boolean }>();
+  const pendingAuthByRequestId = new Map<
+    string | number,
+    { threadId: string; state: LiveThreadState; guardedRebuild?: boolean; stateDir?: string }
+  >();
 
   function clearPendingAuth(threadId: string): void {
     for (const [requestId, pending] of pendingAuthByRequestId) {
@@ -581,8 +610,12 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
 
   function releaseThread(threadId: string): void {
     const live = liveThreads.get(threadId);
-    if (live?.hostAuthState !== undefined) {
-      releasedThreads.set(threadId, { hostAuthState: live.hostAuthState, appDataDir: live.appDataDir });
+    if (live && (live.hostAuthState !== undefined || live.restoreRequired)) {
+      releasedThreads.set(threadId, {
+        ...(live.hostAuthState !== undefined ? { hostAuthState: live.hostAuthState } : {}),
+        appDataDir: live.appDataDir,
+        ...(live.restoreRequired ? { restoreRequired: true } : {}),
+      });
     }
     liveThreads.delete(threadId);
     clearPendingAuth(threadId);
@@ -594,6 +627,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
     stateDir: string | undefined,
     requireRestore: boolean,
     fallbackDynamicTools?: unknown,
+    remainingRestores?: number,
   ): boolean => {
     if (!isProxyActiveForRequest(record)) {
       clearPendingInstructions(stateDir, threadId);
@@ -609,6 +643,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
       const written = writePendingLaunch(stateDir, threadId, {
         ...(fresh !== undefined ? { instructions: fresh } : {}),
         ...(requireRestore ? { requireRestore: true } : {}),
+        ...(requireRestore && remainingRestores !== undefined && remainingRestores > 1 ? { remainingRestores } : {}),
       });
       if (!written && !requireRestore) clearPendingInstructions(stateDir, threadId);
       return !requireRestore || written;
@@ -694,12 +729,16 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         const compactOverride = readEffectiveAutoCompactOverride(record);
         const autoAuthChanged = method === "thread/resume" &&
           hostAuthState !== undefined &&
-          released !== undefined &&
+          released?.hostAuthState !== undefined &&
           hostAuthState !== released.hostAuthState;
-        const requireRestore = method === "thread/resume" &&
-          (manualEpoch !== undefined || autoAuthChanged || liveThreads.get(threadId)?.restoreRequired === true);
+        const authReloadRequired = method === "thread/resume" && (manualEpoch !== undefined || autoAuthChanged);
+        const armedRestoreRequired = method === "thread/resume" &&
+          (liveThreads.get(threadId)?.restoreRequired === true || released?.restoreRequired === true);
+        const requireRestore = authReloadRequired || armedRestoreRequired;
         if (!stageForThread(record, threadId, stateDir, requireRestore)) {
-          return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
+          return reqId !== undefined
+            ? { id: reqId, message: authReloadRequired ? AUTH_RELOAD_GUARD_UNAVAILABLE : RESTORE_GUARD_UNAVAILABLE }
+            : undefined;
         }
         writeHostWorkerEnv(record, hostAuthState, workerState, true);
         const nextState: LiveThreadState = {
@@ -788,7 +827,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
 
         const recordPendingNextState = (nextState: LiveThreadState, guardedRebuild = false): void => {
           if (reqId !== undefined) {
-            pendingAuthByRequestId.set(reqId, { threadId, state: nextState, guardedRebuild });
+            pendingAuthByRequestId.set(reqId, { threadId, state: nextState, guardedRebuild, stateDir });
           } else {
             liveThreads.set(threadId, nextState);
             releasedThreads.delete(threadId);
@@ -819,10 +858,24 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
 
         if (authChanged || live.restoreRequired) {
           if (!live.proxied) {
-            return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_DIRECT_WORKER_UNSUPPORTED } : undefined;
+            return reqId !== undefined
+              ? {
+                  id: reqId,
+                  message: authChanged ? AUTH_RELOAD_DIRECT_WORKER_UNSUPPORTED : RESTORE_GUARD_DIRECT_WORKER_UNSUPPORTED,
+                }
+              : undefined;
           }
-          if (!stageForThread(record, threadId, stateDir, true, live.dynamicTools)) {
-            return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
+          // When recovering a thread BB placed in unrestoredThreads after a failed guarded rebuild,
+          // BB may spawn twice on this turn (first restoreUnrestoredThread, then reconcileExecutionSettings
+          // if the requested settings differ), so allow 2 guarded consumes and clear any leftover on accept.
+          const restoreBudget = live.restoreRequired ? 2 : 1;
+          if (!stageForThread(record, threadId, stateDir, true, live.dynamicTools, restoreBudget)) {
+            return reqId !== undefined
+              ? {
+                  id: reqId,
+                  message: authChanged ? AUTH_RELOAD_GUARD_UNAVAILABLE : RESTORE_GUARD_UNAVAILABLE,
+                }
+              : undefined;
           }
           recordPendingNextState(stageAndBuildNextState(nextCompactOverride), true);
           return undefined;
@@ -884,6 +937,8 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
       if (!record.error) {
         liveThreads.set(pending.threadId, pending.state);
         releasedThreads.delete(pending.threadId);
+        // Clean up any second-spawn reserve when a recovery turn succeeded in a single spawn.
+        if (pending.guardedRebuild) clearPendingInstructions(pending.stateDir, pending.threadId);
       } else if (pending.guardedRebuild) {
         // A failed guarded rebuild can leave the thread in BB's unrestoredThreads queue; keep
         // requireRestore active on the next turn even if the user reverts the setting back.

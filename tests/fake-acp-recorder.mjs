@@ -126,7 +126,8 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
   }
   if (['session/resume', 'session/load'].includes(m.method)) {
-    if (process.env.AGY_TEST_FAIL_RESUME === '1') {
+    const failSpawns = (process.env.AGY_TEST_FAIL_RESUME_SPAWNS ?? '').split(',').map(s => s.trim()).filter(Boolean);
+    if (process.env.AGY_TEST_FAIL_RESUME === '1' || failSpawns.includes(String(spawnCount))) {
       send({ jsonrpc: '2.0', id: m.id, error: { code: -32002, message: 'trajectory not found' } });
     } else {
       send({ jsonrpc: '2.0', id: m.id, result: {} });
