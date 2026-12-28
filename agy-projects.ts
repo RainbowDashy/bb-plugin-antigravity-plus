@@ -121,22 +121,29 @@ export function findAgyProject(
   try {
     names = readdirSync(projectsDir).filter(name => name.endsWith(".json")).sort();
   } catch (error) {
-    if (!isEnoent(error)) {
-      log(`could not list Antigravity projects: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    return undefined;
+    if (isEnoent(error)) return undefined;
+    const message = `could not list Antigravity projects: ${error instanceof Error ? error.message : String(error)}`;
+    log(message);
+    throw new Error(message);
   }
+  let readFailure: Error | undefined;
   for (const name of names) {
     try {
       const read = readBoundedRegularFile(join(projectsDir, name), MAX_PROJECT_BYTES, { followSymlinks: true });
-      if (!read.ok) throw new Error(read.reason);
+      if (!read.ok) {
+        if (read.reason === "missing") continue;
+        throw new Error(read.reason);
+      }
       const project: unknown = JSON.parse(read.content);
       const id = asRecord(project)?.id;
       if (typeof id !== "string" || id.length === 0) continue;
       if (projectFolders(project).some(folder => canonicalPath(folder) === target)) return id;
     } catch (error) {
-      log(`could not read Antigravity project ${name}: ${error instanceof Error ? error.message : String(error)}`);
+      const message = `could not read Antigravity project ${name}: ${error instanceof Error ? error.message : String(error)}`;
+      log(message);
+      readFailure ??= new Error(message);
     }
   }
+  if (readFailure !== undefined) throw readFailure;
   return undefined;
 }

@@ -702,7 +702,57 @@ test("readSwarmWorkerConversationIds and readNewSwarmBoardMessages expose stat-c
       ].join("\n"),
     );
     const next = readNewSwarmBoardMessages(VALID_ID, 2, { appDataDir });
+    assert.equal(next.readable, true);
     assert.equal(next.latestSeq, 3);
     assert.deepEqual(next.messages.map((m) => m.seq), [3]);
+  });
+});
+
+test("readSwarmBoard and readNewSwarmBoardMessages distinguish I/O errors from confirmed absence", { skip: process.platform === "win32" }, async () => {
+  const { chmodSync } = await import("node:fs");
+  withTempAppData((appDataDir) => {
+    const swarmDir = join(appDataDir, "brain", VALID_ID, ".system_generated", "swarm");
+    mkdirSync(swarmDir, { recursive: true });
+    const boardPath = join(swarmDir, "board.jsonl");
+    writeFileSync(boardPath, JSON.stringify({ seq: 1, agent: "coordinator", text: "hello" }) + "\n");
+
+    // Unreadable sole primary board file must throw from readSwarmBoard and mark readable=false in incremental reader.
+    chmodSync(boardPath, 0o000);
+    try {
+      assert.throws(
+        () => readSwarmBoard(VALID_ID, { appDataDir }),
+        /could not read swarm/i,
+        "unreadable sole primary swarm file must throw instead of publishing false absence",
+      );
+      const inc = readNewSwarmBoardMessages(VALID_ID, 0, { appDataDir });
+      assert.equal(inc.readable, false, "unreadable board.jsonl must report readable=false so proxy does not lock cursor 0");
+      assert.equal(inc.latestSeq, 0);
+      assert.deepEqual(inc.messages, []);
+    } finally {
+      chmodSync(boardPath, 0o600);
+    }
+
+    // Unreadable swarm directory must throw when opening primary files instead of publishing false absence.
+    chmodSync(swarmDir, 0o000);
+    try {
+      assert.throws(
+        () => readSwarmBoard(VALID_ID, { appDataDir }),
+        /could not read swarm/i,
+      );
+    } finally {
+      chmodSync(swarmDir, 0o700);
+    }
+
+    // Unreadable parent directory making statSync(swarmDir) fail with EACCES must also throw without leaking raw host paths.
+    const sysGenDir = join(appDataDir, "brain", VALID_ID, ".system_generated");
+    chmodSync(sysGenDir, 0o000);
+    try {
+      assert.throws(
+        () => readSwarmBoard(VALID_ID, { appDataDir }),
+        err => /could not access swarm directory/i.test(String(err)) && !String(err).includes(appDataDir),
+      );
+    } finally {
+      chmodSync(sysGenDir, 0o700);
+    }
   });
 });

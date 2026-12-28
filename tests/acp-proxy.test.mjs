@@ -2983,6 +2983,21 @@ test('real host bridge resumes a thread in the project of its BB project folder 
     assert.equal(resumed.result?.providerThreadId, sessionId, JSON.stringify(resumed));
   });
   assert.match(stored(), /project-1$/);
+
+  // Corrupting project-1.json before a subsequent resume must fail closed, preserve saved project-1 in SQLite,
+  // and prevent session/new fallback (fnd_run_my78pnz8_07879a89_1).
+  writeFileSync(join(projects, 'project-1.json'), '{');
+  await withHost({ ...env, RECORD_FILE: record }, async ({ call }) => {
+    const base = sessionParams(worktree, 'thr-corrupt-project');
+    const refused = await call('thread/resume', {
+      ...base,
+      providerThreadId: sessionId,
+      options: { ...base.options, envVars: { BB_ANTIGRAVITY_PROJECT_DIR: project } },
+    });
+    assert.match(JSON.stringify(refused.error), /project-1\.json/);
+    assert.equal(methods().includes('session/new'), false, 'corrupt project file on restore must not fall back to session/new');
+  });
+  assert.match(stored(), /project-1$/, 'failed host project lookup must NOT overwrite saved project-1 with default-cli-project');
 });
 
 test('proxy ephemeral discovery advertises session/delete, closes before deleting, rejects wrong ids, disqualifies on active methods, and falls back on close', () => {
@@ -4160,7 +4175,7 @@ test('coordinator stages guarded restore on mid-thread autoCompactOverride chang
     '80%',
     'unproxied dropdown change must pin launchSpec.env to prior value instead of triggering an unguarded rebuild',
   );
-  // Explicit bb machine env on an unstageable proxied thread records the new override so subsequent turns stay aligned.
+  // Explicit bb machine env on an unstageable proxied thread must pin both envVars and launchSpec.env back to prior override (fnd_run_my78pnz8_07879a89_2).
   const unstageableCallerEnv = {
     id: 22,
     method: 'turn/start',
@@ -4174,7 +4189,18 @@ test('coordinator stages guarded restore on mid-thread autoCompactOverride chang
     },
   };
   assert.equal(coord.handleInboundRequest(unstageableCallerEnv, dir), undefined);
-  coord.processStdoutMessage({ id: 22, result: { turnId: 't-caller-900k' } });
+  assert.equal(
+    unstageableCallerEnv.params.options.envVars.AGY_CLI_AUTO_COMPACT_OVERRIDE,
+    '700K',
+    'unstageable machine-env change must pin caller envVars back to live override instead of rebuilding unguarded',
+  );
+  assert.equal(
+    unstageableCallerEnv.params.options.providerOptions.acpLaunchSpec.env.AGY_CLI_AUTO_COMPACT_OVERRIDE,
+    '700K',
+    'unstageable machine-env change must also pin launchSpec.env to live override',
+  );
+  coord.processStdoutMessage({ id: 22, result: { turnId: 't-caller-pinned' } });
+  // Once instructions fit again, the real 900K change now stages a guarded rebuild cleanly.
   assert.equal(coord.handleInboundRequest({
     id: 23,
     method: 'turn/start',
@@ -4187,7 +4213,13 @@ test('coordinator stages guarded restore on mid-thread autoCompactOverride chang
       },
     },
   }, dir), undefined);
-  assert.equal(existsSync(pendingPath('thr_shadow')), false, 'accepted caller envVars override must advance tracked state so steady-state turns do not re-stage');
+  assert.equal(
+    JSON.parse(readFileSync(pendingPath('thr_shadow'), 'utf8')).requireRestore,
+    true,
+    'pinned unstageable turn must retain prior 700K baseline so the next stageable 900K turn runs guarded',
+  );
+  coord.processStdoutMessage({ id: 23, result: { turnId: 't-caller-900k' } });
+  rmSync(pendingPath('thr_shadow'), { force: true });
 
   // 11. Armed recovery turn stages remainingRestores=2, cleans up leftover pending file on accept, and uses non-auth wording when unstageable (P3-1, P3-4).
   assert.equal(coord.handleInboundRequest({
@@ -4366,6 +4398,59 @@ test('coordinator stages guarded restore on mid-thread autoCompactOverride chang
     'armed restoreRequired must survive thread/stop -> thread/resume even when hostAuthState is undefined',
   );
   rmSync(pendingPath('thr_armed_no_auth_stamp'), { force: true });
+});
+
+test('proxy leaves swarm board cursor unseeded when board.jsonl is unreadable on resume and seeds cleanly once readable', { skip: process.platform === 'win32' }, async t => {
+  const { chmodSync } = await import('node:fs');
+  const root = mkdtempSync(join(tmpdir(), 'agy-swarm-unseeded-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sessionId = '55555555-6666-4777-8888-999999999999';
+  const swarmDir = join(root, 'brain', sessionId, '.system_generated', 'swarm');
+  mkdirSync(swarmDir, { recursive: true });
+  const boardPath = join(swarmDir, 'board.jsonl');
+  writeFileSync(boardPath, JSON.stringify({ seq: 1, agent: 'worker-1', text: '@coordinator [done] old pre-resume work' }) + '\n');
+
+  const toClient = [];
+  const proxy = new AgyAcpProxy({
+    toAgent: () => {},
+    toClient: raw => toClient.push(JSON.parse(raw)),
+    store: createInstructionStore(undefined),
+    appDataDir: root,
+  });
+
+  // Resume while board.jsonl is transiently unreadable: cursor must stay unseeded (not locked at 0).
+  chmodSync(boardPath, 0o000);
+  try {
+    proxy.fromClient(line({ id: 1, method: 'session/resume', params: { sessionId, cwd: root, mcpServers: [] } }));
+    proxy.fromAgent(line({ id: 1, result: {} }));
+  } finally {
+    chmodSync(boardPath, 0o600);
+  }
+
+  // First flush after board.jsonl becomes readable seeds the cursor to seq 1 without replaying stale pre-resume posts.
+  proxy.fromClient(line({ id: 2, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text: 'check swarm' }] } }));
+  proxy.fromAgent(line({
+    method: 'session/update',
+    params: { sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'c1', name: 'read_board', status: 'in_progress' } },
+  }));
+  const staleCards = toClient.filter(m => m.params?.update?.name === 'swarm_worker_result');
+  assert.equal(staleCards.length, 0, 'first flush after unreadable resume must seed cursor without replaying stale posts');
+
+  // Subsequent new post at seq 2 IS surfaced once seeded.
+  writeFileSync(
+    boardPath,
+    [
+      JSON.stringify({ seq: 1, agent: 'worker-1', text: '@coordinator [done] old pre-resume work' }),
+      JSON.stringify({ seq: 2, agent: 'worker-2', text: '@coordinator [done] new live work' }),
+    ].join('\n') + '\n',
+  );
+  proxy.fromAgent(line({
+    method: 'session/update',
+    params: { sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'c2', name: 'read_board', status: 'completed' } },
+  }));
+  const liveCards = toClient.filter(m => m.params?.update?.name === 'swarm_worker_result' && m.params?.update?.status === 'completed');
+  assert.equal(liveCards.length, 1);
+  assert.equal(liveCards[0].params.update.rawInput.seq, 2);
 });
 
 test('real host bridge forwards autoCompactOverride, lets bb machine env override it, rebuilds guardedly on change, and pins turn/steer', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
@@ -4712,6 +4797,59 @@ test('real host bridge forwards autoCompactOverride, lets bb machine env overrid
         assert.ok(turn.result, JSON.stringify(turn));
         await waitFor(m => messages.indexOf(m) >= from && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
         assert.equal(unpLaunches().length, 1, 'unproxied dropdown change must keep the active worker instead of rebuilding unguarded');
+
+        // Unproxied bb machine env change must ALSO pin and keep the active worker instead of rebuilding unguarded (fnd_run_my78pnz8_07879a89_2).
+        const from2 = messages.length;
+        const machineEnvTurn = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_cmpe222223',
+          input: [{ type: 'text', text: 'machine env 900K without proxy' }],
+          options: {
+            ...withCompactSpec(base, undefined),
+            envVars: { BB_THREAD_ID: 'thr_compact_unproxied', BB_AGY_ACP_PROXY: '0', AGY_CLI_AUTO_COMPACT_OVERRIDE: '900K' },
+          },
+        });
+        assert.ok(machineEnvTurn.result, JSON.stringify(machineEnvTurn));
+        await waitFor(m => messages.indexOf(m) >= from2 && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+        assert.equal(unpLaunches().length, 1, 'unproxied bb machine env compaction change must keep the active worker instead of rebuilding unguarded');
+      },
+    );
+  }
+
+  // Part 2c: Unstageable (oversized instructions) bb machine env compaction change on a proxied thread leaves worker launch count and session unchanged.
+  {
+    const { root: ovRoot, env: ovEnv, launches: ovLaunches } = setupFakeAgy(t, agent);
+    const cleanOvEnv = { ...ovEnv };
+    delete cleanOvEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+    await withHost(
+      { ...cleanOvEnv, AGY_TEST_FAIL_RESUME: '1' },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(ovRoot, 'thr_compact_unstageable_env');
+        const started = await call('thread/start', {
+          ...base,
+          options: {
+            ...withCompactSpec(base, undefined),
+            envVars: { BB_THREAD_ID: 'thr_compact_unstageable_env', AGY_CLI_AUTO_COMPACT_OVERRIDE: '700K' },
+          },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+        const from = messages.length;
+        const turn = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_cmpg222222',
+          input: [{ type: 'text', text: 'unstageable 900K machine env change' }],
+          options: {
+            ...withCompactSpec(base, undefined),
+            instructions: 'w'.repeat(4 * 1024 * 1024),
+            envVars: { BB_THREAD_ID: 'thr_compact_unstageable_env', AGY_CLI_AUTO_COMPACT_OVERRIDE: '900K' },
+          },
+        });
+        assert.ok(turn.result, JSON.stringify(turn));
+        await waitFor(m => messages.indexOf(m) >= from && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+        assert.equal(ovLaunches().length, 1, 'unstageable bb machine env change must not respawn the worker unguarded');
       },
     );
   }

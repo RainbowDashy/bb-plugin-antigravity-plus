@@ -179,11 +179,7 @@ export function createProfileBindings(path = defaultProfileBindingsPath()) {
   }
 
   function getAppDataDir(providerThreadId: string): string | undefined {
-    try {
-      return readBindings(path).find(binding => binding.appDataDir && binding.sessionIds.includes(providerThreadId))?.appDataDir;
-    } catch {
-      return undefined;
-    }
+    return readBindings(path).find(binding => binding.appDataDir && binding.sessionIds.includes(providerThreadId))?.appDataDir;
   }
 
   return {

@@ -133,34 +133,62 @@ function readExactBytes(fd: number, size: number, position: number): Buffer {
   return offset === size ? buf : buf.subarray(0, offset);
 }
 
-/** Reads a JSON file only if its size fits within maxBytes; never tail-slices a JSON object. */
-function readBoundedJsonText(path: string, maxBytes: number): string | null {
-  if (!existsSync(path)) return null;
+type BoundedTextReadResult =
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly reason: "missing" | "unusable" | "error"; readonly detail?: string };
+
+interface BoundedTailValue {
+  text: string;
+  tailTruncated: boolean;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}
+
+type BoundedTailReadResult =
+  | { readonly ok: true; readonly value: BoundedTailValue }
+  | { readonly ok: false; readonly reason: "missing" | "unusable" | "error"; readonly detail?: string };
+
+function isMissingFsError(error: unknown): boolean {
+  const code = error instanceof Error && "code" in error ? (error as { code?: unknown }).code : undefined;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function readBoundedJsonTextResult(path: string, maxBytes: number): BoundedTextReadResult {
   const opened = openRegularFileReadOnly(path);
-  if (!opened.ok) return null;
+  if (!opened.ok) {
+    if (opened.reason === "missing") return { ok: false, reason: "missing" };
+    if (opened.reason === "not-regular-file") return { ok: false, reason: "unusable" };
+    return { ok: false, reason: "error", detail: `could not open ${basename(path)}` };
+  }
   const { fd, size } = opened.handle;
   try {
-    if (size === 0 || size > maxBytes) return null;
-    return readExactBytes(fd, size, 0).toString("utf8");
-  } catch {
-    return null;
+    if (size === 0 || size > maxBytes) return { ok: false, reason: "unusable" };
+    return { ok: true, text: readExactBytes(fd, size, 0).toString("utf8") };
+  } catch (error) {
+    return { ok: false, reason: "error", detail: error instanceof Error ? error.message : String(error) };
   } finally {
     try { closeSync(fd); } catch { /* ignore */ }
   }
 }
 
-/** Reads at most the trailing maxBytes of an NDJSON file without loading larger files into memory. */
-function readBoundedTailLines(
-  path: string,
-  maxBytes: number,
-): { text: string; tailTruncated: boolean; size: number; mtimeMs: number; ctimeMs: number } | null {
-  if (!existsSync(path)) return null;
+/** Reads a JSON file only if its size fits within maxBytes; never tail-slices a JSON object. */
+function readBoundedJsonText(path: string, maxBytes: number): string | null {
+  const read = readBoundedJsonTextResult(path, maxBytes);
+  return read.ok ? read.text : null;
+}
+
+function readBoundedTailLinesResult(path: string, maxBytes: number): BoundedTailReadResult {
   const opened = openRegularFileReadOnly(path);
-  if (!opened.ok) return null;
+  if (!opened.ok) {
+    if (opened.reason === "missing") return { ok: false, reason: "missing" };
+    if (opened.reason === "not-regular-file") return { ok: false, reason: "unusable" };
+    return { ok: false, reason: "error", detail: `could not open ${basename(path)}` };
+  }
   const { fd, size, mtimeMs, ctimeMs } = opened.handle;
   try {
     if (size === 0) {
-      return { text: "", tailTruncated: false, size: 0, mtimeMs, ctimeMs };
+      return { ok: true, value: { text: "", tailTruncated: false, size: 0, mtimeMs, ctimeMs } };
     }
     const start = Math.max(0, size - maxBytes);
     const toRead = size - start;
@@ -170,12 +198,18 @@ function readBoundedTailLines(
       const firstNewline = text.indexOf("\n");
       text = firstNewline >= 0 ? text.slice(firstNewline + 1) : "";
     }
-    return { text, tailTruncated, size, mtimeMs, ctimeMs };
-  } catch {
-    return null;
+    return { ok: true, value: { text, tailTruncated, size, mtimeMs, ctimeMs } };
+  } catch (error) {
+    return { ok: false, reason: "error", detail: error instanceof Error ? error.message : String(error) };
   } finally {
     try { closeSync(fd); } catch { /* ignore */ }
   }
+}
+
+/** Reads at most the trailing maxBytes of an NDJSON file without loading larger files into memory. */
+function readBoundedTailLines(path: string, maxBytes: number): BoundedTailValue | null {
+  const read = readBoundedTailLinesResult(path, maxBytes);
+  return read.ok ? read.value : null;
 }
 
 function safeNonNegInt(value: unknown): number | null {
@@ -752,31 +786,35 @@ export function readNewSwarmBoardMessages(
   providerThreadId: string,
   afterSeq: number,
   options?: ReadSwarmBoardOptions,
-): { latestSeq: number; messages: SwarmMessage[] } {
+): { latestSeq: number; messages: SwarmMessage[]; readable: boolean } {
   const trimmedId = providerThreadId.trim();
-  if (!UUID_PATTERN.test(trimmedId)) return { latestSeq: afterSeq, messages: [] };
+  if (!UUID_PATTERN.test(trimmedId)) return { latestSeq: afterSeq, messages: [], readable: true };
   const appDataDir = resolveSwarmAppDataDir(options);
   const boardPath = join(appDataDir, "brain", trimmedId, ".system_generated", "swarm", "board.jsonl");
   try {
     const st = statSync(boardPath);
-    if (!st.isFile()) return { latestSeq: afterSeq, messages: [] };
+    if (!st.isFile()) return { latestSeq: afterSeq, messages: [], readable: true };
     const cached = boardMessagesCache.get(boardPath);
     if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs) {
       boardMessagesCache.touch(boardPath);
-      if (cached.latestSeq <= afterSeq) return { latestSeq: cached.latestSeq, messages: [] };
+      if (cached.latestSeq <= afterSeq) return { latestSeq: cached.latestSeq, messages: [], readable: true };
       return {
         latestSeq: cached.latestSeq,
         messages: cached.messages.filter((m) => m.seq > afterSeq),
+        readable: true,
       };
     }
-  } catch {
+  } catch (error) {
     boardMessagesCache.delete(boardPath);
-    return { latestSeq: afterSeq, messages: [] };
+    return { latestSeq: afterSeq, messages: [], readable: isMissingFsError(error) };
   }
 
   const maxBytes = options?.maxFileBytes ?? MAX_JSON_FILE_BYTES;
-  const boardRaw = readBoundedTailLines(boardPath, maxBytes);
-  if (!boardRaw) return { latestSeq: afterSeq, messages: [] };
+  const boardRead = readBoundedTailLinesResult(boardPath, maxBytes);
+  if (!boardRead.ok) {
+    return { latestSeq: afterSeq, messages: [], readable: boardRead.reason !== "error" };
+  }
+  const boardRaw = boardRead.value;
   const { messages } = parseBoardMessages(boardRaw);
   const sorted = [...messages].sort((a, b) => a.seq - b.seq);
   const latestSeq = sorted.reduce((max, m) => Math.max(max, m.seq), 0);
@@ -790,6 +828,7 @@ export function readNewSwarmBoardMessages(
   return {
     latestSeq: Math.max(afterSeq, latestSeq),
     messages: sorted.filter((m) => m.seq > afterSeq),
+    readable: true,
   };
 }
 
@@ -802,17 +841,34 @@ export function readSwarmBoard(providerThreadId: string, options?: ReadSwarmBoar
   const maxBytes = options?.maxFileBytes ?? MAX_JSON_FILE_BYTES;
   const appDataDir = resolveSwarmAppDataDir(options);
   const swarmDir = join(appDataDir, "brain", trimmedId, ".system_generated", "swarm");
-  if (!existsSync(swarmDir)) {
-    return emptySwarmBoardSnapshot(trimmedId);
+  try {
+    const dirStat = statSync(swarmDir);
+    if (!dirStat.isDirectory()) return emptySwarmBoardSnapshot(trimmedId);
+  } catch (error) {
+    if (isMissingFsError(error)) return emptySwarmBoardSnapshot(trimmedId);
+    const code = error instanceof Error && "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : "I/O error";
+    throw new Error(`Could not access swarm directory (${code})`);
   }
 
-  const membersRaw = parseJsonObject(readBoundedJsonText(join(swarmDir, "members.json"), maxBytes));
-  const boardRaw = readBoundedTailLines(join(swarmDir, "board.jsonl"), maxBytes);
-  const swarmRaw = parseJsonObject(readBoundedJsonText(join(swarmDir, "swarm.json"), maxBytes));
+  const membersRead = readBoundedJsonTextResult(join(swarmDir, "members.json"), maxBytes);
+  const boardRead = readBoundedTailLinesResult(join(swarmDir, "board.jsonl"), maxBytes);
+  const swarmRead = readBoundedJsonTextResult(join(swarmDir, "swarm.json"), maxBytes);
+  const membersRaw = membersRead.ok ? parseJsonObject(membersRead.text) : null;
+  const boardRaw = boardRead.ok ? boardRead.value : null;
+  const swarmRaw = swarmRead.ok ? parseJsonObject(swarmRead.text) : null;
   const planRaw = parseJsonObject(readBoundedJsonText(join(swarmDir, "plan.json"), maxBytes));
 
   const hasSwarmFiles = membersRaw !== null || boardRaw !== null || swarmRaw !== null;
   if (!hasSwarmFiles) {
+    const primaryError = [membersRead, boardRead, swarmRead].find(
+      (read): read is { readonly ok: false; readonly reason: "error"; readonly detail?: string } =>
+        !read.ok && read.reason === "error",
+    );
+    if (primaryError) {
+      throw new Error(`Could not read swarm state: ${primaryError.detail ?? "I/O error"}`);
+    }
     return emptySwarmBoardSnapshot(trimmedId);
   }
 

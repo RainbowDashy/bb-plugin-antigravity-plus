@@ -49,7 +49,7 @@ test('findAgyProject matches existing projects by exact folder or gitFolder and 
   assert.equal(findAgyProject(gemini, folder('git')), 'project-git');
 });
 
-test('findAgyProject logs unreadable project files without creating files and still matches readable projects', t => {
+test('findAgyProject matches readable projects past broken files and throws when errors prevent ruling out a match', t => {
   const { root, gemini, projects, folder, save } = projectStore(t);
   assert.equal(findAgyProject(gemini, join(root, 'missing')), undefined);
 
@@ -59,8 +59,21 @@ test('findAgyProject logs unreadable project files without creating files and st
   const logs = [];
   assert.equal(findAgyProject(gemini, app, line => logs.push(line)), 'project-app');
   assert.match(logs.join('\n'), /broken\.json/);
-  assert.equal(findAgyProject(gemini, folder('other'), line => logs.push(line)), undefined);
+  assert.throws(
+    () => findAgyProject(gemini, folder('other'), line => logs.push(line)),
+    /broken\.json/,
+    'unresolved lookup with a failed project file read must throw instead of returning default undefined',
+  );
   assert.deepEqual(readdirSync(projects).sort(), ['broken.json', 'project-app.json']);
+
+  // Non-ENOENT directory listing error (e.g. config/projects is a regular file -> ENOTDIR) must throw.
+  const badGemini = join(root, 'bad-gemini');
+  mkdirSync(join(badGemini, 'config'), { recursive: true });
+  writeFileSync(join(badGemini, 'config', 'projects'), 'not-a-directory');
+  assert.throws(
+    () => findAgyProject(badGemini, app, line => logs.push(line)),
+    /could not list Antigravity projects/,
+  );
 });
 
 test('findAgyProject compares real paths', { skip: process.platform === 'win32' }, t => {

@@ -994,10 +994,15 @@ export default experimental_defineHostEntry({
     readSwarmBoard: ({ providerThreadId }) => readSwarmBoard(providerThreadId, {
       appDataDir: getProfileBindings().getAppDataDir(providerThreadId.trim()),
     }),
-    readSwarmScreenshot: ({ providerThreadId, screenshotId }) =>
-      readSwarmScreenshot(providerThreadId, screenshotId, {
-        appDataDir: getProfileBindings().getAppDataDir(providerThreadId.trim()),
-      }),
+    readSwarmScreenshot: ({ providerThreadId, screenshotId }) => {
+      let appDataDir: string | undefined;
+      try {
+        appDataDir = getProfileBindings().getAppDataDir(providerThreadId.trim());
+      } catch {
+        return { found: false, dataUrl: null, error: "Failed to load screenshot" };
+      }
+      return readSwarmScreenshot(providerThreadId, screenshotId, { appDataDir });
+    },
     readAuthStateStamp: () => ({
       stamp: readAgyAuthStateStamp(resolveAgyAppDataDir(resolveAntigravityProfileArgs(process.env))) ?? null,
     }),

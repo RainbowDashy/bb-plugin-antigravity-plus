@@ -203,6 +203,24 @@ test('the Swarm host handler reads the bound session profile after a legacy bind
   ], { env: { ...env, BB_ANTIGRAVITY_APP_DATA_DIR: join(root, 'other-profile') }, encoding: 'utf8', timeout: 30_000 }));
   assert.equal(snapshot.exists, true);
   assert.equal(snapshot.title, 'Bound profile board');
+
+  // Corrupt profile-bindings.json must make readSwarmBoard reject (not publish false absence on default profile)
+  // while readSwarmScreenshot preserves its structured error contract (fnd_run_my78pnz8_07879a89_3).
+  writeFileSync(path, '{corrupt');
+  const errorCheck = JSON.parse(execFileSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e',
+    `const { experimental_createHostEntryHarness } = await import("@get-bb/plugin-sdk/testing/host");
+     const { default: host } = await import("./host.ts");
+     const harness = experimental_createHostEntryHarness(host);
+     try {
+       let boardRejected = false;
+       try { await harness.experimental_call("readSwarmBoard", { providerThreadId: process.argv[1] }); } catch { boardRejected = true; }
+       const shot = await harness.experimental_call("readSwarmScreenshot", { providerThreadId: process.argv[1], screenshotId: "1:0" });
+       console.log(JSON.stringify({ boardRejected, shot }));
+     } finally { await harness.experimental_dispose(); }`,
+    providerThreadId,
+  ], { env: { ...env, BB_ANTIGRAVITY_APP_DATA_DIR: join(root, 'other-profile') }, encoding: 'utf8', timeout: 30_000 }));
+  assert.equal(errorCheck.boardRejected, true, 'readSwarmBoard must reject when profile-bindings.json cannot be read');
+  assert.deepEqual(errorCheck.shot, { found: false, dataUrl: null, error: 'Failed to load screenshot' });
 });
 
 test('notification-form stop and discard release pending requests and discard drops the binding', t => {
@@ -294,7 +312,12 @@ test('profile-bindings fails closed on oversized files and POSIX FIFOs without b
     execFileSync('mkfifo', [fifoPath]);
     const fifoBindings = createProfileBindings(fifoPath);
     assert.match(fifoBindings.handleRequest(startReq)?.message ?? '', /Could not read or save/);
-    assert.equal(fifoBindings.getAppDataDir('any-session'), undefined);
+    assert.throws(() => fifoBindings.getAppDataDir('any-session'));
     fifoBindings.dispose();
   }
+  const corruptPath = join(stateDir, 'corrupt-bindings.json');
+  writeFileSync(corruptPath, '{not-json');
+  const corruptBindings = createProfileBindings(corruptPath);
+  assert.throws(() => corruptBindings.getAppDataDir('any-session'));
+  corruptBindings.dispose();
 });

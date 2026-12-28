@@ -407,11 +407,16 @@ function readEffectiveAutoCompactOverride(record: Record<string, any>): string |
   return readOwnEnvValue(specEnv, AUTO_COMPACT_OVERRIDE_ENV_KEY).value;
 }
 
-function restoreLaunchSpecCompactOverride(record: Record<string, any>, previous: string | undefined): void {
+function pinEffectiveAutoCompactOverride(record: Record<string, any>, previous: string | undefined): void {
+  const envVars = record.params?.options?.envVars;
+  const callerPresent = readOwnEnvValue(envVars, AUTO_COMPACT_OVERRIDE_ENV_KEY).present;
+  if (callerPresent) {
+    setEnvValue(envVars as Record<string, unknown>, AUTO_COMPACT_OVERRIDE_ENV_KEY, previous);
+  }
   const spec = record.params?.options?.providerOptions?.acpLaunchSpec;
   if (!spec || typeof spec !== "object" || Array.isArray(spec)) return;
   if (!spec.env || typeof spec.env !== "object" || Array.isArray(spec.env)) {
-    if (previous === undefined) return;
+    if (previous === undefined || callerPresent) return;
     spec.env = {};
   }
   setEnvValue(spec.env as Record<string, unknown>, AUTO_COMPACT_OVERRIDE_ENV_KEY, previous);
@@ -826,7 +831,6 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           hasCallerEnv ||
           (!live.callerHadEnvVars && (effectiveHostAuthState !== undefined || live.workerState !== undefined));
         const compactOverrideChanged = bridgeReconcilesEnv && observedCompactOverride !== live.compactOverride;
-        const callerSetCompactOverride = readOwnEnvValue(envVars, AUTO_COMPACT_OVERRIDE_ENV_KEY).present;
 
         const recordPendingNextState = (nextState: LiveThreadState, guardedRebuild = false): void => {
           if (reqId !== undefined) {
@@ -889,14 +893,11 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
             return undefined;
           }
         }
-        // Degrade safely without an unguarded rebuild when unproxied or unstageable on a settings-only compaction change.
-        if (compactOverrideChanged && !callerSetCompactOverride) {
-          restoreLaunchSpecCompactOverride(record, live.compactOverride);
+        // Degrade safely without an unguarded rebuild when unproxied or unstageable, regardless of env source.
+        if (compactOverrideChanged) {
+          pinEffectiveAutoCompactOverride(record, live.compactOverride);
         }
         writeHostWorkerEnv(record, effectiveHostAuthState, live.workerState, !live.callerHadEnvVars);
-        if (compactOverrideChanged && callerSetCompactOverride) {
-          recordPendingNextState({ ...live, compactOverride: observedCompactOverride }, false);
-        }
       }
       return undefined;
     },
@@ -1469,6 +1470,7 @@ export class AgyAcpProxy {
     }
     if (this.swarmBoardCursors.has(sessionId)) return;
     const current = readNewSwarmBoardMessages(sessionId, 0, { appDataDir });
+    if (!current.readable) return;
     this.swarmBoardCursors.set(sessionId, current.latestSeq);
     if (current.latestSeq > 0) this.activeSwarmSessions.add(sessionId);
   }
@@ -1527,8 +1529,13 @@ export class AgyAcpProxy {
     if (!appDataDir) return;
     if (!allowPromptEnd && !this.hasActivePrompt(sessionId)) return;
     if (this.cancelledSessions.has(sessionId) || this.hasActiveCompaction(sessionId)) return;
+    if (!this.swarmBoardCursors.has(sessionId)) {
+      this.seedSwarmBoardCursor(sessionId, true);
+      return;
+    }
     const cursor = this.swarmBoardCursors.get(sessionId) ?? 0;
-    const { latestSeq, messages } = readNewSwarmBoardMessages(sessionId, cursor, { appDataDir });
+    const { latestSeq, messages, readable } = readNewSwarmBoardMessages(sessionId, cursor, { appDataDir });
+    if (!readable) return;
     if (latestSeq > cursor) {
       this.swarmBoardCursors.set(sessionId, latestSeq);
     }
