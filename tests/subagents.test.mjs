@@ -204,3 +204,127 @@ test('Full access with subagentsDisabled downgrades bridge options, preserves re
   assert.equal(c.usesRestrictedFullAccess('child-t'), true);
   assert.equal(forked.parsed.params.options.permissionMode, 'accept-edits');
 });
+
+test('allows user turn/steer (permissionEscalation deny -> ask) on unattended turns without mutating active policy (#27)', () => {
+  for (const mode of ['accept-edits', 'auto']) {
+    for (const autoApprove of [false, true]) {
+      for (const subagentsDisabled of [false, true]) {
+        const c = createSubagentController();
+        const threadId = `unattended-${mode}-${autoApprove}-${subagentsDisabled}`;
+        const unattendedStart = c.rememberAndTransformRequest(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'turn/start',
+          params: {
+            threadId,
+            options: {
+              permissionMode: mode,
+              permissionScope: 'workspace',
+              approvalReviewer: 'user',
+              permissionEscalation: 'deny',
+              providerOptions: { autoApprove, promptOnSandboxEscape: true, subagentsDisabled },
+            },
+          },
+        }));
+        assert.equal(unattendedStart.policyError, undefined);
+        const policyBefore = c.getThreadPolicy(threadId);
+        assert.equal(policyBefore?.permissionEscalation, 'deny');
+        assert.equal(policyBefore?.approvalMode.kind, 'ask');
+
+        // Normal user steer (permissionEscalation: "ask") with unchanged permissionMode and subagentsDisabled must succeed.
+        const userSteer = c.prepareRequest(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'turn/steer',
+          params: {
+            threadId,
+            options: {
+              permissionMode: mode,
+              permissionScope: 'workspace',
+              approvalReviewer: 'user',
+              permissionEscalation: 'ask',
+              providerOptions: { autoApprove, promptOnSandboxEscape: true, subagentsDisabled },
+            },
+          },
+        }));
+        assert.equal(userSteer.policyError, undefined, `${threadId}: user steer on unattended turn must be allowed`);
+        userSteer.commit();
+        // Active unattended policy must stay immutable until the next turn/start.
+        assert.deepEqual(c.getThreadPolicy(threadId), policyBefore);
+        if (subagentsDisabled) {
+          assert.match(userSteer.parsed.params.options.instructions, /Native Antigravity subagent tools/);
+        }
+
+        // Changing permissionMode during deny -> ask must still be rejected.
+        const modeFlipSteer = c.prepareRequest(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'turn/steer',
+          params: {
+            threadId,
+            options: {
+              permissionMode: 'full',
+              permissionScope: 'full',
+              approvalReviewer: null,
+              permissionEscalation: 'ask',
+              providerOptions: { autoApprove, promptOnSandboxEscape: true, subagentsDisabled },
+            },
+          },
+        }));
+        assert.ok(modeFlipSteer.policyError, `${threadId}: mode change during unattended steer must stay rejected`);
+
+        // Flipping subagentsDisabled during deny -> ask must still be rejected.
+        const subagentFlipSteer = c.prepareRequest(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'turn/steer',
+          params: {
+            threadId,
+            options: {
+              permissionMode: mode,
+              permissionScope: 'workspace',
+              approvalReviewer: 'user',
+              permissionEscalation: 'ask',
+              providerOptions: { autoApprove, promptOnSandboxEscape: true, subagentsDisabled: !subagentsDisabled },
+            },
+          },
+        }));
+        assert.ok(subagentFlipSteer.policyError, `${threadId}: subagentsDisabled flip during unattended steer must stay rejected`);
+      }
+    }
+  }
+
+  // Reverse direction (ask -> deny) must stay rejected.
+  const c = createSubagentController();
+  c.rememberAndTransformRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 10,
+    method: 'turn/start',
+    params: {
+      threadId: 'user-turn',
+      options: {
+        permissionMode: 'accept-edits',
+        permissionScope: 'workspace',
+        approvalReviewer: 'user',
+        permissionEscalation: 'ask',
+        providerOptions: { autoApprove: false, promptOnSandboxEscape: true, subagentsDisabled: false },
+      },
+    },
+  }));
+  const reverseSteer = c.prepareRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 11,
+    method: 'turn/steer',
+    params: {
+      threadId: 'user-turn',
+      options: {
+        permissionMode: 'accept-edits',
+        permissionScope: 'workspace',
+        approvalReviewer: 'user',
+        permissionEscalation: 'deny',
+        providerOptions: { autoApprove: false, promptOnSandboxEscape: true, subagentsDisabled: false },
+      },
+    },
+  }));
+  assert.ok(reverseSteer.policyError, 'ask -> deny escalation change on turn/steer must stay rejected');
+});

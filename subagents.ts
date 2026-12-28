@@ -200,6 +200,21 @@ function policiesMatch(left: ThreadPolicy, right: ThreadPolicy): boolean {
   );
 }
 
+/**
+ * Unattended/system-initiated turns (such as child-thread wakeups or scheduled turns) run with
+ * `permissionEscalation: "deny"`, whereas a user's `turn/steer` arrives with `permissionEscalation: "ask"`.
+ * Permit that escalation transition when `permissionMode` and `subagentsEnabled` stay unchanged
+ * without mutating the active turn's `previousPolicy`.
+ */
+function isUserSteerOnUnattendedTurn(previous: ThreadPolicy, next: ThreadPolicy): boolean {
+  return (
+    previous.permissionEscalation === "deny" &&
+    next.permissionEscalation === "ask" &&
+    previous.permissionMode === next.permissionMode &&
+    previous.subagentsEnabled === next.subagentsEnabled
+  );
+}
+
 function parseApprovalEnvelope(message: unknown): {
   id: string | number;
   threadId: string;
@@ -414,9 +429,10 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     );
 
     // Queued turn/steer arrives while the current turn can still have pending approvals.
-    // Never mutate the active turn's policy; reject steers that change approval or subagent settings.
+    // Never mutate the active turn's policy; reject steers that change approval or subagent settings
+    // (except a normal user steer transitioning an unattended turn from permissionEscalation "deny" -> "ask").
     if (method === "turn/steer") {
-      if (previousPolicy && !policiesMatch(previousPolicy, nextPolicy)) {
+      if (previousPolicy && !policiesMatch(previousPolicy, nextPolicy) && !isUserSteerOnUnattendedTurn(previousPolicy, nextPolicy)) {
         const safeOutbound = transformOutboundRequest(line, request, params, previousPolicy);
         return {
           line: safeOutbound.line,
