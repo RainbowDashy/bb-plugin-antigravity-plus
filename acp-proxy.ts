@@ -1080,6 +1080,25 @@ const isResponse = (m: Json) => m.method === undefined && m.id !== undefined && 
 
 interface SessionContext { cwd: unknown; mcpServers: unknown }
 interface NewSessionContext { params: Json; projectId?: string; instructions?: string; isFork?: boolean }
+interface PendingSteer {
+  readonly clientSteerId: unknown;
+  readonly agentPromptId: string;
+}
+interface QueuedSteer {
+  readonly clientSteerId: unknown;
+  readonly params: Json;
+}
+interface ActiveTurn {
+  readonly sessionId: string;
+  readonly clientPromptId: unknown;
+  currentAgentPromptId: unknown;
+  sentToAgent: boolean;
+  cancelled: boolean;
+  accumulatedUsage?: Json;
+  cancelledFallbackResponse?: Json;
+  pendingSteer?: PendingSteer;
+  readonly queuedSteers: QueuedSteer[];
+}
 
 function rejectOptionIds(options: unknown): Set<string> {
   const ids = new Set<string>();
@@ -1107,6 +1126,8 @@ export interface AgyAcpProxyOptions {
   project?: AgyProjects;
   /** Removes a verified zero-step ephemeral discovery session created during `model/list`. */
   deleteEphemeralSession?(sessionId: string): boolean;
+  /** Advertise `_meta.steering.supported` and translate `_session/steering` into in-place `session/prompt` (default true). */
+  steer?: boolean;
   log?(message: string): void;
 }
 
@@ -1118,6 +1139,7 @@ export class AgyAcpProxy {
   private readonly cancelledSessions = new Set<string>();
   private nativeFork = false;
   private nativeDelete = false;
+  private nativeSteering = false;
   private ephemeralSessionId: string | undefined;
   private ephemeralDisqualified = false;
   private ephemeralCleaned = false;
@@ -1126,7 +1148,9 @@ export class AgyAcpProxy {
   private restoreFailedMessage: string | undefined;
   private projectFailedMessage: string | undefined;
   private readonly compactions = new Map<unknown, { sessionId: string; text: string; modelActed: boolean }>();
-  private readonly promptRequests = new Map<unknown, string | undefined>();
+  private readonly activeTurnsBySession = new Map<string, ActiveTurn>();
+  private readonly activeTurnByAgentId = new Map<unknown, ActiveTurn>();
+  private readonly orphanedAgentPromptIds = new Set<string>();
   private readonly internal = new Map<string, (response: Json) => void>();
   private readonly permissionRequests = new Map<unknown, { sessionId: string; rejectOptionIds: Set<string> }>();
   private readonly deniedSessions = new Set<string>();
@@ -1161,14 +1185,21 @@ export class AgyAcpProxy {
     if (isResponse(message)) this.notePermissionReply(message);
     if (message.method === "session/cancel") {
       const cancelSessionId = message.params?.sessionId;
-      if (typeof cancelSessionId === "string") this.cancelledSessions.add(cancelSessionId);
+      if (typeof cancelSessionId === "string") {
+        this.cancelledSessions.add(cancelSessionId);
+        const turn = this.activeTurnsBySession.get(cancelSessionId);
+        if (turn) {
+          turn.cancelled = true;
+          this.refuseQueuedSteers(turn);
+        }
+      }
       return this.options.toAgent(line);
     }
     if (isRequest(message)) {
       const params: Json = message.params && typeof message.params === "object" ? message.params : {};
       switch (message.method) {
         case "initialize":
-          if (this.options.fork || this.options.deleteEphemeralSession) this.initializeRequests.add(message.id);
+          this.initializeRequests.add(message.id);
           break;
         case "session/new":
           if (this.requireRestore || this.projectFailedMessage !== undefined) {
@@ -1254,12 +1285,30 @@ export class AgyAcpProxy {
             this.cancelledSessions.delete(promptSessionId);
             this.deniedSessions.delete(promptSessionId);
           }
-          this.promptRequests.set(message.id, promptSessionId);
           if (isCompactPrompt(params) && promptSessionId) {
             this.compactions.set(message.id, { sessionId: promptSessionId, text: "", modelActed: false });
+          } else if (promptSessionId) {
+            const turn: ActiveTurn = {
+              sessionId: promptSessionId,
+              clientPromptId: message.id,
+              currentAgentPromptId: message.id,
+              sentToAgent: false,
+              cancelled: false,
+              queuedSteers: [],
+            };
+            this.activeTurnsBySession.set(promptSessionId, turn);
+            this.activeTurnByAgentId.set(message.id, turn);
+            if (this.liftInstructions(message, params, line, turn)) return;
+            turn.sentToAgent = true;
+            break;
           }
           if (this.liftInstructions(message, params, line)) return;
           break;
+        }
+        case "_session/steering": {
+          this.disqualifyEphemeralSession();
+          if (this.nativeSteering) break;
+          return this.handleSessionSteering(message, params);
         }
       }
     }
@@ -1274,10 +1323,154 @@ export class AgyAcpProxy {
   }
 
   private hasActivePrompt(sessionId: string): boolean {
-    for (const activeSessionId of this.promptRequests.values()) {
-      if (activeSessionId === sessionId) return true;
+    return this.activeTurnsBySession.has(sessionId) || this.hasActiveCompaction(sessionId);
+  }
+
+  private replySteerOutcome(clientSteerId: unknown, outcome: "injected" | "promptRequired" | "refused"): void {
+    this.options.toClient(JSON.stringify({ jsonrpc: "2.0", id: clientSteerId, result: { outcome } }));
+  }
+
+  private refuseQueuedSteers(turn: ActiveTurn): void {
+    for (const queued of turn.queuedSteers.splice(0)) {
+      this.replySteerOutcome(queued.clientSteerId, "refused");
     }
-    return false;
+  }
+
+  private dispatchSteer(turn: ActiveTurn, clientSteerId: unknown, params: Json): void {
+    const agentPromptId = `${INTERNAL_ID_PREFIX}steer-${++this.seq}`;
+    turn.pendingSteer = { clientSteerId, agentPromptId };
+    this.activeTurnByAgentId.set(agentPromptId, turn);
+    this.options.toAgent(JSON.stringify({
+      jsonrpc: "2.0",
+      id: agentPromptId,
+      method: "session/prompt",
+      params: { sessionId: turn.sessionId, prompt: params.prompt },
+    }));
+  }
+
+  private handleSessionSteering(message: Json, params: Json): void {
+    const sessionId = typeof params.sessionId === "string" && params.sessionId.length > 0 ? params.sessionId : undefined;
+    if (!sessionId || !Array.isArray(params.prompt) || params.prompt.length === 0) {
+      this.options.toClient(JSON.stringify({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: { code: -32602, message: "_session/steering requires sessionId and non-empty prompt" },
+      }));
+      return;
+    }
+    if (this.hasActiveCompaction(sessionId)) {
+      return this.replySteerOutcome(message.id, "promptRequired");
+    }
+    const turn = this.activeTurnsBySession.get(sessionId);
+    if (!turn || !turn.sentToAgent) {
+      return this.replySteerOutcome(message.id, "promptRequired");
+    }
+    if (turn.cancelled || this.cancelledSessions.has(sessionId) || this.followUpBlocked > 0 || isCompactPrompt(params)) {
+      return this.replySteerOutcome(message.id, "refused");
+    }
+    if (turn.pendingSteer !== undefined) {
+      turn.queuedSteers.push({ clientSteerId: message.id, params });
+      return;
+    }
+    this.dispatchSteer(turn, message.id, params);
+  }
+
+  private finalizeTurnResponse(turn: ActiveTurn, message: Json): void {
+    if (this.activeTurnsBySession.get(turn.sessionId) === turn) {
+      this.activeTurnsBySession.delete(turn.sessionId);
+    }
+    this.refuseQueuedSteers(turn);
+    if (message.error) {
+      if (turn.cancelledFallbackResponse) {
+        const fallback = turn.cancelledFallbackResponse;
+        const mergedUsage = mergePromptUsage(turn.accumulatedUsage, fallback.result?.usage);
+        const result = mergedUsage !== undefined ? { ...fallback.result, usage: mergedUsage } : fallback.result;
+        this.options.toClient(JSON.stringify({ ...fallback, id: turn.clientPromptId, result }));
+        return;
+      }
+      if (isExecutorBusyError(message.error)) {
+        const { data, message: errorMessage } = message.error;
+        const existingData = data && typeof data === "object" && !Array.isArray(data) ? data : {};
+        const details = typeof data === "string" ? data : existingData.details ?? errorMessage;
+        this.options.toClient(JSON.stringify({
+          ...message,
+          id: turn.clientPromptId,
+          error: {
+            ...message.error,
+            code: ACP_SESSION_BUSY_ERROR_CODE,
+            data: {
+              ...existingData,
+              ...(typeof details === "string" ? { details } : {}),
+              reason: "session_busy",
+            },
+          },
+        }));
+        return;
+      }
+      this.options.toClient(JSON.stringify({ ...message, id: turn.clientPromptId }));
+      return;
+    }
+    const mergedUsage = mergePromptUsage(turn.accumulatedUsage, message.result?.usage);
+    const result = mergedUsage !== undefined ? { ...message.result, usage: mergedUsage } : message.result;
+    const finalMessage: Json = { ...message, id: turn.clientPromptId, result };
+    if (this.continueAfterDenial(finalMessage, turn.sessionId)) return;
+    if (this.activeSwarmSessions.has(turn.sessionId)) {
+      this.flushSwarmCompletions(turn.sessionId, true);
+    }
+    this.options.toClient(JSON.stringify(finalMessage));
+  }
+
+  private handleActiveTurnAgentResponse(turn: ActiveTurn, message: Json): void {
+    // Case 1: The pending steer prompt replied before the active prompt finished.
+    if (turn.pendingSteer && turn.pendingSteer.agentPromptId === message.id) {
+      const steer = turn.pendingSteer;
+      turn.pendingSteer = undefined;
+      if (message.error) {
+        this.replySteerOutcome(steer.clientSteerId, "refused");
+        this.refuseQueuedSteers(turn);
+        return;
+      }
+      turn.accumulatedUsage = mergePromptUsage(turn.accumulatedUsage, message.result?.usage);
+      this.replySteerOutcome(steer.clientSteerId, "injected");
+      if (!turn.cancelled && turn.queuedSteers.length > 0) {
+        const next = turn.queuedSteers.shift()!;
+        this.dispatchSteer(turn, next.clientSteerId, next.params);
+      }
+      return;
+    }
+
+    // Case 2: The currently active prompt finished while a steer prompt is still in flight.
+    if (turn.pendingSteer !== undefined) {
+      const steer = turn.pendingSteer;
+      turn.pendingSteer = undefined;
+      const supersededCleanly = !message.error && !turn.cancelled && message.result?.stopReason !== "cancelled";
+      if (supersededCleanly) {
+        turn.accumulatedUsage = mergePromptUsage(turn.accumulatedUsage, message.result?.usage);
+        turn.currentAgentPromptId = steer.agentPromptId;
+        this.replySteerOutcome(steer.clientSteerId, "injected");
+        if (turn.queuedSteers.length > 0) {
+          const next = turn.queuedSteers.shift()!;
+          this.dispatchSteer(turn, next.clientSteerId, next.params);
+        }
+        return;
+      }
+      this.replySteerOutcome(steer.clientSteerId, "refused");
+      this.refuseQueuedSteers(turn);
+      if (turn.cancelled) {
+        // Wait for agy to finish cancelling the in-flight steer prompt before replying to the client prompt.
+        turn.accumulatedUsage = mergePromptUsage(turn.accumulatedUsage, message.result?.usage);
+        if (!message.error) turn.cancelledFallbackResponse = message;
+        turn.currentAgentPromptId = steer.agentPromptId;
+        return;
+      }
+      this.activeTurnByAgentId.delete(steer.agentPromptId);
+      this.orphanedAgentPromptIds.add(steer.agentPromptId);
+      this.finalizeTurnResponse(turn, message);
+      return;
+    }
+
+    // Case 3: Final active prompt for this turn completed.
+    this.finalizeTurnResponse(turn, message);
   }
 
   fromAgent(line: string): void {
@@ -1313,13 +1506,19 @@ export class AgyAcpProxy {
       if (this.handleSwarmSessionUpdate(message)) return;
     }
     if (message && isResponse(message)) {
+      if (typeof message.id === "string" && this.orphanedAgentPromptIds.delete(message.id)) {
+        return;
+      }
       const callback = typeof message.id === "string" ? this.internal.get(message.id) : undefined;
       if (callback) {
         this.internal.delete(message.id);
         return callback(message);
       }
-      const promptSessionId = this.promptRequests.get(message.id);
-      const isPromptResponse = this.promptRequests.delete(message.id);
+      const activeTurn = this.activeTurnByAgentId.get(message.id);
+      if (activeTurn) {
+        this.activeTurnByAgentId.delete(message.id);
+        return this.handleActiveTurnAgentResponse(activeTurn, message);
+      }
       const compaction = this.compactions.get(message.id);
       if (compaction) {
         this.compactions.delete(message.id);
@@ -1337,27 +1536,23 @@ export class AgyAcpProxy {
             },
           }));
         }
-      }
-      if (isPromptResponse && message.error && isExecutorBusyError(message.error)) {
-        const { data, message: errorMessage } = message.error;
-        const existingData = data && typeof data === "object" && !Array.isArray(data) ? data : {};
-        const details = typeof data === "string" ? data : existingData.details ?? errorMessage;
-        return this.options.toClient(JSON.stringify({
-          ...message,
-          error: {
-            ...message.error,
-            code: ACP_SESSION_BUSY_ERROR_CODE,
-            data: {
-              ...existingData,
-              ...(typeof details === "string" ? { details } : {}),
-              reason: "session_busy",
+        if (message.error && isExecutorBusyError(message.error)) {
+          const { data, message: errorMessage } = message.error;
+          const existingData = data && typeof data === "object" && !Array.isArray(data) ? data : {};
+          const details = typeof data === "string" ? data : existingData.details ?? errorMessage;
+          return this.options.toClient(JSON.stringify({
+            ...message,
+            error: {
+              ...message.error,
+              code: ACP_SESSION_BUSY_ERROR_CODE,
+              data: {
+                ...existingData,
+                ...(typeof details === "string" ? { details } : {}),
+                reason: "session_busy",
+              },
             },
-          },
-        }));
-      }
-      if (isPromptResponse && !compaction && promptSessionId && this.continueAfterDenial(message, promptSessionId)) return;
-      if (isPromptResponse && !compaction && !message.error && promptSessionId && this.activeSwarmSessions.has(promptSessionId)) {
-        this.flushSwarmCompletions(promptSessionId, true);
+          }));
+        }
       }
       if (this.restoreRequests.delete(message.id) && message.error) {
         this.restoreFailedMessage =
@@ -1369,9 +1564,17 @@ export class AgyAcpProxy {
         const sessionCaps = message.result?.agentCapabilities?.sessionCapabilities;
         if (sessionCaps?.fork !== undefined) this.nativeFork = true;
         if (sessionCaps?.delete !== undefined) this.nativeDelete = true;
+        if (message.result?._meta?.steering?.supported === true) this.nativeSteering = true;
+        const agentVersion = parseAgyVersion(String(message.result?.agentInfo?.version ?? ""));
+        const canSteer =
+          this.options.steer !== false &&
+          !this.options.deleteEphemeralSession &&
+          !this.nativeSteering &&
+          (agentVersion === undefined || !isAgyVersionTooOld(agentVersion));
         let out = message;
         if (this.options.fork && !this.nativeFork) out = advertiseFork(out);
         if (this.options.deleteEphemeralSession && !this.nativeDelete) out = advertiseDelete(out);
+        if (canSteer) out = advertiseSteering(out);
         return this.options.toClient(out === message ? line : JSON.stringify(out));
       }
       const context = this.newSessionRequests.get(message.id);
@@ -1456,6 +1659,20 @@ export class AgyAcpProxy {
     this.swarmBoardCursors.delete(sessionId);
     this.activeSwarmSessions.delete(sessionId);
     this.swarmToolDecisions.delete(sessionId);
+    const turn = this.activeTurnsBySession.get(sessionId);
+    if (turn) {
+      this.activeTurnsBySession.delete(sessionId);
+      this.activeTurnByAgentId.delete(turn.currentAgentPromptId);
+      if (typeof turn.currentAgentPromptId === "string" && turn.currentAgentPromptId.startsWith(INTERNAL_ID_PREFIX)) {
+        this.orphanedAgentPromptIds.add(turn.currentAgentPromptId);
+      }
+      if (turn.pendingSteer) {
+        this.activeTurnByAgentId.delete(turn.pendingSteer.agentPromptId);
+        this.orphanedAgentPromptIds.add(turn.pendingSteer.agentPromptId);
+        this.replySteerOutcome(turn.pendingSteer.clientSteerId, "refused");
+      }
+      this.refuseQueuedSteers(turn);
+    }
     for (const [id, request] of this.permissionRequests) {
       if (request.sessionId === sessionId) this.permissionRequests.delete(id);
     }
@@ -1629,7 +1846,13 @@ export class AgyAcpProxy {
       { sessionId, prompt: [{ type: "text", text: DENIED_PERMISSION_FOLLOW_UP }] },
       followUp => {
         this.deniedSessions.delete(sessionId);
-        this.options.toClient(JSON.stringify(followUp.error ? response : { ...followUp, id: response.id }));
+        if (followUp.error) {
+          this.options.toClient(JSON.stringify(response));
+          return;
+        }
+        const mergedUsage = mergePromptUsage(response.result?.usage, followUp.result?.usage);
+        const result = mergedUsage !== undefined ? { ...followUp.result, usage: mergedUsage } : followUp.result;
+        this.options.toClient(JSON.stringify({ ...followUp, id: response.id, result }));
       },
       { block: "requests-only" },
     );
@@ -1725,7 +1948,7 @@ export class AgyAcpProxy {
     return JSON.stringify({ ...message, params: { ...params, _meta: withSystemPrompt(params._meta, instructions) } });
   }
 
-  private liftInstructions(message: Json, params: Json, line: string): boolean {
+  private liftInstructions(message: Json, params: Json, line: string, turn?: ActiveTurn): boolean {
     const sessionId = params.sessionId;
     const prompt = params.prompt;
     if (typeof sessionId !== "string" || !Array.isArray(prompt) || prompt.length < 2) return false;
@@ -1742,6 +1965,7 @@ export class AgyAcpProxy {
       mcpServers: Array.isArray(session.mcpServers) ? session.mcpServers : [],
       _meta: withSystemPrompt(undefined, instructions),
     }, response => {
+      if (turn) turn.sentToAgent = true;
       if (response.error) {
         this.options.log?.(`session/resume with system prompt failed; sending instructions in the prompt: ${JSON.stringify(response.error)}`);
         this.options.toAgent(line);
@@ -1868,6 +2092,60 @@ export function advertiseDelete(response: Json): Json {
   return { ...response, result: { ...result, agentCapabilities: { ...capabilities, sessionCapabilities: session } } };
 }
 
+/** Adds `_meta.steering.supported: true` to an initialize result unless the agent already advertises steering. */
+export function advertiseSteering(response: Json): Json {
+  const result = response.result ?? {};
+  const existingMeta = result._meta && typeof result._meta === "object" && !Array.isArray(result._meta) ? result._meta : {};
+  const existingSteering = existingMeta.steering && typeof existingMeta.steering === "object" && !Array.isArray(existingMeta.steering)
+    ? existingMeta.steering
+    : {};
+  if (existingSteering.supported === true) return response;
+  return {
+    ...response,
+    result: {
+      ...result,
+      _meta: { ...existingMeta, steering: { ...existingSteering, supported: true } },
+    },
+  };
+}
+
+function readNonNegInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/** Sums two ACP `session/prompt` `result.usage` payloads across steered segments without dropping optional counters. */
+export function mergePromptUsage(left: unknown, right: unknown): Json | undefined {
+  const a = left && typeof left === "object" && !Array.isArray(left) ? (left as Json) : undefined;
+  const b = right && typeof right === "object" && !Array.isArray(right) ? (right as Json) : undefined;
+  if (!a) return b;
+  if (!b) return a;
+  const sum = (key: string): number | undefined => {
+    const av = readNonNegInt(a[key]);
+    const bv = readNonNegInt(b[key]);
+    if (av === undefined && bv === undefined) return undefined;
+    return (av ?? 0) + (bv ?? 0);
+  };
+  const totalTokens = sum("totalTokens");
+  const inputTokens = sum("inputTokens");
+  const outputTokens = sum("outputTokens");
+  if (totalTokens === undefined || inputTokens === undefined || outputTokens === undefined) {
+    return readNonNegInt(b.totalTokens) !== undefined &&
+      readNonNegInt(b.inputTokens) !== undefined &&
+      readNonNegInt(b.outputTokens) !== undefined
+      ? b
+      : a;
+  }
+  const merged: Json = { ...a, ...b, totalTokens, inputTokens, outputTokens };
+  for (const optionalKey of ["thoughtTokens", "cachedReadTokens", "cachedWriteTokens"] as const) {
+    const av = readNonNegInt(a[optionalKey]);
+    const bv = readNonNegInt(b[optionalKey]);
+    if (av !== undefined || bv !== undefined) {
+      merged[optionalKey] = (av ?? 0) + (bv ?? 0);
+    }
+  }
+  return merged;
+}
+
 function parse(line: string): Json | undefined {
   try {
     const value = JSON.parse(line);
@@ -1967,6 +2245,7 @@ export function repointBridgeMcpServers(
 const GUARDED_CLIENT_METHODS = new Set<string>([
   ...MCP_SESSION_METHODS,
   "session/prompt",
+  "_session/steering",
   "session/close",
   "session/delete",
 ]);

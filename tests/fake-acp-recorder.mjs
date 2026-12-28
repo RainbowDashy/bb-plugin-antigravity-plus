@@ -141,6 +141,118 @@ createInterface({ input: process.stdin }).on('line', line => {
     return;
   }
   if (m.method === 'session/prompt') {
+    if (process.env.AGY_TEST_STEER_IN_PLACE === '1' || process.env.AGY_TEST_STEER_IN_PLACE === 'reject') {
+      prompts += 1;
+      if (prompts === 1) {
+        pendingSteerPromptId = m.id;
+        if (process.env.AGY_TEST_STEER_IN_PLACE === '1') {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'call_long_cmd',
+                name: 'run_command',
+                kind: 'execute',
+                status: 'in_progress',
+                title: 'Run long command',
+                rawInput: { CommandLine: 'sleep 12' },
+              },
+            },
+          });
+        } else {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'waiting on prompt 1' } },
+            },
+          });
+        }
+        return;
+      }
+      if (process.env.AGY_TEST_STEER_IN_PLACE === 'reject' && pendingSteerPromptId !== null) {
+        send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'question is pending' } });
+        return;
+      }
+      if (process.env.AGY_TEST_STEER_IN_PLACE === 'reject') {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fallback resend reply' } },
+          },
+        });
+        send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+        return;
+      }
+      if (prompts === 2) {
+        const supersededId = pendingSteerPromptId;
+        pendingSteerPromptId = m.id;
+        send({
+          jsonrpc: '2.0',
+          id: supersededId,
+          result: {
+            stopReason: 'end_turn',
+            usage: { totalTokens: 150, inputTokens: 100, outputTokens: 30, thoughtTokens: 20, cachedReadTokens: 40 },
+          },
+        });
+        setTimeout(() => {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'call_long_cmd',
+                name: 'run_command',
+                kind: 'execute',
+                status: 'completed',
+                title: 'Run long command',
+                content: [{ type: 'content', content: { type: 'text', text: 'done\nExit code: 0' } }],
+              },
+            },
+          });
+        }, 15);
+        return;
+      }
+      if (prompts === 3) {
+        const supersededId = pendingSteerPromptId;
+        pendingSteerPromptId = null;
+        send({
+          jsonrpc: '2.0',
+          id: supersededId,
+          result: {
+            stopReason: 'end_turn',
+            usage: { totalTokens: 200, inputTokens: 120, outputTokens: 50, thoughtTokens: 30, cachedReadTokens: 60 },
+          },
+        });
+        setTimeout(() => {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'all steered work complete' } },
+            },
+          });
+          send({
+            jsonrpc: '2.0',
+            id: m.id,
+            result: {
+              stopReason: 'end_turn',
+              usage: { totalTokens: 250, inputTokens: 150, outputTokens: 70, thoughtTokens: 30, cachedReadTokens: 80 },
+            },
+          });
+        }, 15);
+        return;
+      }
+    }
     if (process.env.AGY_TEST_STEER_STREAM === '1') {
       if (++prompts === 1) {
         pendingSteerPromptId = m.id;
@@ -148,6 +260,19 @@ createInterface({ input: process.stdin }).on('line', line => {
           sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'half written reply' } },
         } });
       } else {
+        if (pendingSteerPromptId !== null) {
+          // Mirror real agy 1.5.0+: a second session/prompt supersedes the first prompt in place.
+          const supersededId = pendingSteerPromptId;
+          pendingSteerPromptId = null;
+          send({ jsonrpc: '2.0', id: supersededId, result: { stopReason: 'end_turn' } });
+          setTimeout(() => {
+            send({ jsonrpc: '2.0', method: 'session/update', params: {
+              sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fresh reply after steer' } },
+            } });
+            send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+          }, 15);
+          return;
+        }
         send({ jsonrpc: '2.0', method: 'session/update', params: {
           sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fresh reply after steer' } },
         } });

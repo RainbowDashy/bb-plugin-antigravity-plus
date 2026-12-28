@@ -39,7 +39,9 @@ resumes, forks, changes accounts, or shuts down.
   `auto-all` instead of `ask` when `subagentsEnabled` is true until an
   accepted un-downgraded `permissionMode: "full"` restores native Full mode),
   rejects queued `turn/steer` policy changes so active turns keep their
-  approval rules, and stays free of `fs`, subprocesses, and `as any`.
+  approval rules (permitting only `permissionEscalation: "deny" -> "ask"` for
+  user steers on unattended turns with unchanged `permissionMode` and
+  `subagentsEnabled`, still keeping `previousPolicy` immutable), and stays free of `fs`, subprocesses, and `as any`.
 - `host.ts` rejects empty (0-byte) `localImage` attachments before admission,
   admits the original request, enriches options and instructions strictly
   against accepted thread state (`subagents.ts` and
@@ -148,7 +150,12 @@ resumes, forks, changes accounts, or shuts down.
   `cleanupEphemeralDiscoverySession` in `agy-fork.ts` inline only when
   `session/close` succeeds (deferring failed closes and uncleaned sessions to
   child exit), and permanently disqualifies deletion on any prompt, resume,
-  load, fork, or second `session/new`), and denied-permission follow-up on the ACP
+  load, fork, or second `session/new`), native in-place steering (`_meta.steering.supported: true`
+  advertisement for `agy 1.5.0+` unless already advertised by `agy`, translating
+  `_session/steering` into in-place `session/prompt`, holding superseded prompt
+  replies until the final steer settles with summed `usage`, queuing rapid-fire
+  steers, and returning `refused`/`promptRequired` cleanly on rejection, cancel,
+  close, idle, or `/compact`), and denied-permission follow-up on the ACP
   wire. Route proxy-originated requests through `request()` and session
   teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread
   and sessions to their local profile. `quota-limit.ts` classifies terminal

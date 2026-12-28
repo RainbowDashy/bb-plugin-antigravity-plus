@@ -92,7 +92,7 @@ _Comparison up to date as of BB `0.52.0` and Antigravity CLI `1.6.4`._
 | **Command cards and safety** | ⚠️ Generic ACP cards, no sandbox-escape guard | ✅ Plain-English summaries, **Outside of sandbox** badges, sandbox-only approval, `--sandbox` toggle |
 | **Background tasks, subagents, turns** | ⚠️ Silent background tasks, CLI-only subagents, collapsed turns | ✅ Persistent background banners across restarts, optional BB child-thread delegation, flat completed turns, sidebar error icon |
 | **CLI sign-in, install, and updates** | ⚠️ Binary check only; manual install and updates | ✅ Zero-token sign-in check, **Settings -> Updates**, and one-click Install / Update |
-| **Isolation, telemetry, and reliability** | ⚠️ Shared `agy acp` worker, telemetry on, no profile passthrough | ✅ `--process-per-session`, `--disable-telemetry`, custom profiles with drift lock, existing Antigravity project rules, reload-safe sessions, auto-recycling workers on CLI updates and executor errors, cached-model protection on transient discovery failures, directory-switch workspace sync, busy-prompt retry, denied-permission follow-up, 0-byte image guard |
+| **Isolation, telemetry, and reliability** | ⚠️ Shared `agy acp` worker, telemetry on, no profile passthrough, steering cancels running turns | ✅ `--process-per-session`, `--disable-telemetry`, custom profiles with drift lock, existing Antigravity project rules, reload-safe sessions, native in-place turn steering, auto-recycling workers on CLI updates and executor errors, cached-model protection on transient discovery failures, directory-switch workspace sync, busy-prompt retry, denied-permission follow-up, 0-byte image guard |
 
 ## What you get
 

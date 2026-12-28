@@ -15,12 +15,14 @@ import {
   AgyAcpProxy,
   advertiseDelete,
   advertiseFork,
+  advertiseSteering,
   createInstructionStore,
   createProxyLineHandlers,
   createSessionInstructionsCoordinator,
   describeOutdatedAgy,
   extractSystemInstructions,
   isAgyVersionTooOld,
+  mergePromptUsage,
   parseAgyVersion,
   repointBridgeMcpServers,
   touchProxyHostCopy,
@@ -4451,6 +4453,329 @@ test('proxy leaves swarm board cursor unseeded when board.jsonl is unreadable on
   const liveCards = toClient.filter(m => m.params?.update?.name === 'swarm_worker_result' && m.params?.update?.status === 'completed');
   assert.equal(liveCards.length, 1);
   assert.equal(liveCards[0].params.update.rawInput.seq, 2);
+});
+
+test('proxy advertises _meta.steering.supported, translates _session/steering into in-place session/prompt, sums usage, and handles refusal/cancel/close (#26)', () => {
+  // 1. initialize advertisement: 1.5.0+ advertises, <1.5.0 skips, ephemeral discovery skips, native passes through.
+  {
+    assert.deepEqual(advertiseSteering({ id: 1, result: {} }).result._meta, { steering: { supported: true } });
+
+    const toAgent = [];
+    const toClient = [];
+    const p = new AgyAcpProxy({ toAgent: l => toAgent.push(JSON.parse(l)), toClient: l => toClient.push(JSON.parse(l)), store: createInstructionStore(undefined) });
+    p.fromClient(line({ id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+    p.fromAgent(line({ id: 1, result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.6.4' }, _meta: { existing: 1 } } }));
+    assert.deepEqual(toClient[0].result._meta, { existing: 1, steering: { supported: true } });
+
+    const oldClient = [];
+    const pOld = new AgyAcpProxy({ toAgent: () => {}, toClient: l => oldClient.push(JSON.parse(l)), store: createInstructionStore(undefined) });
+    pOld.fromClient(line({ id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+    pOld.fromAgent(line({ id: 1, result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.4.9' } } }));
+    assert.equal(oldClient[0].result._meta?.steering?.supported, undefined, 'agy < 1.5.0 must not advertise steering');
+
+    const nativeAgent = [];
+    const nativeClient = [];
+    const pNative = new AgyAcpProxy({ toAgent: l => nativeAgent.push(JSON.parse(l)), toClient: l => nativeClient.push(JSON.parse(l)), store: createInstructionStore(undefined) });
+    pNative.fromClient(line({ id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+    pNative.fromAgent(line({ id: 1, result: { protocolVersion: 1, _meta: { steering: { supported: true, native: 1 } } } }));
+    assert.deepEqual(nativeClient[0].result._meta, { steering: { supported: true, native: 1 } });
+    pNative.fromClient(line({ id: 2, method: '_session/steering', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'hi' }] } }));
+    assert.equal(nativeAgent.at(-1).method, '_session/steering', 'native steering must pass through untouched');
+  }
+
+  // 2. mergePromptUsage unit checks (sums required + optional, preserves non-null counters against null).
+  assert.deepEqual(
+    mergePromptUsage(
+      { totalTokens: 100, inputTokens: 80, outputTokens: 20, cachedReadTokens: 40 },
+      { totalTokens: 60, inputTokens: 40, outputTokens: 20, thoughtTokens: 10, cachedReadTokens: null },
+    ),
+    { totalTokens: 160, inputTokens: 120, outputTokens: 40, cachedReadTokens: 40, thoughtTokens: 10 },
+  );
+
+  // 3. Single, rapid-fire queued, and consecutive steers hold P1 reply and sum usage across all 3 segments.
+  {
+    const toAgent = [];
+    const toClient = [];
+    const p = new AgyAcpProxy({ toAgent: l => toAgent.push(JSON.parse(l)), toClient: l => toClient.push(JSON.parse(l)), store: createInstructionStore(undefined) });
+    p.fromClient(line({ id: 1, method: 'initialize', params: {} }));
+    p.fromAgent(line({ id: 1, result: { protocolVersion: 1, agentInfo: { version: '1.6.4' } } }));
+
+    // Idle session -> promptRequired.
+    p.fromClient(line({ id: 2, method: '_session/steering', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'idle' }] } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 2, result: { outcome: 'promptRequired' } });
+
+    // Invalid params -> -32602.
+    p.fromClient(line({ id: 3, method: '_session/steering', params: { sessionId: 's1', prompt: [] } }));
+    assert.equal(toClient.at(-1).error?.code, -32602);
+
+    // Start active prompt P1.
+    p.fromClient(line({ id: 10, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'run task' }] } }));
+    assert.equal(toAgent.at(-1).id, 10);
+
+    // /compact steer is refused while turn runs.
+    p.fromClient(line({ id: 11, method: '_session/steering', params: { sessionId: 's1', prompt: [{ type: 'text', text: '/compact' }] } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 11, result: { outcome: 'refused' } });
+
+    // Two rapid-fire steers C1 and C2 before P1 replies: C1 dispatches S1, C2 queues behind C1.
+    p.fromClient(line({ id: 12, method: '_session/steering', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'steer 1' }] } }));
+    const s1 = toAgent.at(-1);
+    assert.equal(s1.method, 'session/prompt');
+    assert.deepEqual(s1.params, { sessionId: 's1', prompt: [{ type: 'text', text: 'steer 1' }] });
+    const countAfterS1 = toAgent.length;
+
+    p.fromClient(line({ id: 13, method: '_session/steering', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'steer 2' }] } }));
+    assert.equal(toAgent.length, countAfterS1, 'second rapid-fire steer must queue until first handoff completes');
+
+    // agy supersedes P1 with usage U1 -> C1 gets injected, P1 stays held, C2 immediately dispatches S2.
+    const clientBeforeP1 = toClient.length;
+    p.fromAgent(line({ id: 10, result: { stopReason: 'end_turn', usage: { totalTokens: 100, inputTokens: 70, outputTokens: 20, thoughtTokens: 10, cachedReadTokens: 30 } } }));
+    assert.equal(toClient.length, clientBeforeP1 + 1);
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 12, result: { outcome: 'injected' } });
+    const s2 = toAgent.at(-1);
+    assert.equal(s2.method, 'session/prompt');
+    assert.deepEqual(s2.params.prompt, [{ type: 'text', text: 'steer 2' }]);
+
+    // agy supersedes S1 with usage U2 -> C2 gets injected, P1 still held.
+    p.fromAgent(line({ id: s1.id, result: { stopReason: 'end_turn', usage: { totalTokens: 80, inputTokens: 50, outputTokens: 20, thoughtTokens: 10, cachedReadTokens: 20 } } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 13, result: { outcome: 'injected' } });
+    assert.equal(toClient.some(m => m.id === 10), false, 'P1 must remain held while S2 is running');
+
+    // agy finishes S2 with usage U3 -> P1 finally resolves with summed usage U1 + U2 + U3.
+    p.fromAgent(line({ id: s2.id, result: { stopReason: 'end_turn', usage: { totalTokens: 50, inputTokens: 30, outputTokens: 15, thoughtTokens: 5, cachedReadTokens: 10 } } }));
+    assert.deepEqual(toClient.at(-1), {
+      jsonrpc: '2.0',
+      id: 10,
+      result: {
+        stopReason: 'end_turn',
+        usage: { totalTokens: 230, inputTokens: 150, outputTokens: 55, thoughtTokens: 25, cachedReadTokens: 60 },
+      },
+    });
+  }
+
+  // 4. Steer rejection by agy replies refused and leaves P1 intact; /compact active returns promptRequired.
+  {
+    const toAgent = [];
+    const toClient = [];
+    const p = new AgyAcpProxy({ toAgent: l => toAgent.push(JSON.parse(l)), toClient: l => toClient.push(JSON.parse(l)), store: createInstructionStore(undefined) });
+    p.fromClient(line({ id: 20, method: 'session/prompt', params: { sessionId: 's2', prompt: [{ type: 'text', text: 'ask user' }] } }));
+    p.fromClient(line({ id: 21, method: '_session/steering', params: { sessionId: 's2', prompt: [{ type: 'text', text: 'steer while question open' }] } }));
+    const rejectedSteer = toAgent.at(-1);
+    p.fromAgent(line({ id: rejectedSteer.id, error: { code: -32000, message: 'question is pending' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 21, result: { outcome: 'refused' } });
+    assert.equal(toClient.some(m => m.id === 20), false);
+    p.fromAgent(line({ id: 20, result: { stopReason: 'end_turn' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 20, result: { stopReason: 'end_turn' } });
+
+    // Active /compact -> promptRequired (does not cancel compaction).
+    p.fromClient(line({ id: 22, method: 'session/prompt', params: { sessionId: 's2', prompt: [{ type: 'text', text: '/compact' }] } }));
+    p.fromClient(line({ id: 23, method: '_session/steering', params: { sessionId: 's2', prompt: [{ type: 'text', text: 'after compact' }] } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 23, result: { outcome: 'promptRequired' } });
+    p.fromAgent(line({ id: 22, result: { stopReason: 'end_turn' } }));
+  }
+
+  // 5. session/cancel while pendingSteer + queuedSteer are in flight refuses both steers and waits for S1 before closing P1.
+  {
+    const toAgent = [];
+    const toClient = [];
+    const p = new AgyAcpProxy({ toAgent: l => toAgent.push(JSON.parse(l)), toClient: l => toClient.push(JSON.parse(l)), store: createInstructionStore(undefined) });
+    p.fromClient(line({ id: 30, method: 'session/prompt', params: { sessionId: 's3', prompt: [{ type: 'text', text: 'work' }] } }));
+    p.fromClient(line({ id: 31, method: '_session/steering', params: { sessionId: 's3', prompt: [{ type: 'text', text: 'steer 1' }] } }));
+    const s1 = toAgent.at(-1);
+    p.fromClient(line({ id: 32, method: '_session/steering', params: { sessionId: 's3', prompt: [{ type: 'text', text: 'steer 2' }] } }));
+    p.fromClient(line({ method: 'session/cancel', params: { sessionId: 's3' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 32, result: { outcome: 'refused' } });
+    p.fromAgent(line({ id: 30, result: { stopReason: 'cancelled' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 31, result: { outcome: 'refused' } });
+    assert.equal(toClient.some(m => m.id === 30), false, 'P1 must wait for in-flight cancelled steer S1 to unwind');
+    p.fromAgent(line({ id: s1.id, error: { code: -32000, message: 'cancelled' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 30, result: { stopReason: 'cancelled' } });
+  }
+
+  // 6. session/close refuses open steer and swallows late agent reply to internal steer id.
+  {
+    const toAgent = [];
+    const toClient = [];
+    const p = new AgyAcpProxy({ toAgent: l => toAgent.push(JSON.parse(l)), toClient: l => toClient.push(JSON.parse(l)), store: createInstructionStore(undefined) });
+    p.fromClient(line({ id: 40, method: 'session/prompt', params: { sessionId: 's4', prompt: [{ type: 'text', text: 'work' }] } }));
+    p.fromClient(line({ id: 41, method: '_session/steering', params: { sessionId: 's4', prompt: [{ type: 'text', text: 'steer' }] } }));
+    const s1 = toAgent.at(-1);
+    p.fromClient(line({ id: 42, method: 'session/close', params: { sessionId: 's4' } }));
+    assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 41, result: { outcome: 'refused' } });
+    const beforeLate = toClient.length;
+    p.fromAgent(line({ id: s1.id, result: { stopReason: 'cancelled' } }));
+    assert.equal(toClient.length, beforeLate, 'late reply to orphaned internal steer must be swallowed');
+  }
+});
+
+test('real host bridge steers running agy turns in place during an open tool call, sums usage across steers, falls back on refusal, and allows unattended user steer (#26, #27)', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+
+  // Part A: Two consecutive in-place steers while a command tool call is running -> zero session/cancel, summed usage, 1 turn.boundary.
+  {
+    const { root, env } = setupFakeAgy(t, agent);
+    const recordFile = join(root, 'steer-inplace-record.jsonl');
+    const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    await withHost(
+      { ...env, AGY_TEST_STEER_IN_PLACE: '1', RECORD_FILE: recordFile },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(root, 'thr_steer_inplace');
+        const started = await call('thread/start', {
+          ...base,
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_steer_inplace' } },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+
+        assert.ok((await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_stpa222222',
+          input: [{ type: 'text', text: 'run sleep 12' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_steer_inplace' } },
+        })).result);
+        // Wait for the command tool call to open (still in_progress).
+        await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'item.open' && d.item?.type === 'command'));
+
+        // Steer #1 while run_command is still open -> must inject in place without session/cancel.
+        assert.ok((await call('turn/steer', {
+          ...base,
+          providerThreadId: sessionId,
+          expectedTurnId: 'turn-1',
+          clientRequestId: 'creq_stpa222223',
+          input: [{ type: 'text', text: 'also check README' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_steer_inplace' } },
+        })).result);
+        await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'input.accepted' && d.clientRequestId === 'creq_stpa222223'));
+        await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'item.close' && d.status === 'completed'));
+
+        // Steer #2 while steer #1 is still running -> must also inject in place without session/cancel.
+        assert.ok((await call('turn/steer', {
+          ...base,
+          providerThreadId: sessionId,
+          expectedTurnId: 'turn-1',
+          clientRequestId: 'creq_stpa222224',
+          input: [{ type: 'text', text: 'and summarize' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_steer_inplace' } },
+        })).result);
+        await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'input.accepted' && d.clientRequestId === 'creq_stpa222224'));
+        await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+
+        const recorded = readRecorded();
+        assert.equal(recorded.filter(m => m.method === 'session/cancel').length, 0, 'in-place steering must NOT send session/cancel');
+        assert.equal(recorded.filter(m => m.method === 'session/prompt').length, 3, 'initial prompt + 2 steers must reach agy as 3 session/prompt calls');
+
+        const deltas = messages.flatMap(m => m.params?.deltas ?? []);
+        assert.equal(deltas.filter(d => d.kind === 'turn.boundary').length, 1, 'entire steered turn must finish with one turn.boundary');
+        const usageDeltas = deltas.filter(d => d.kind === 'usage');
+        assert.equal(usageDeltas.length, 1, 'summed usage must emit once when the final steer ends');
+        // U1 (100/30/20/40) + U2 (120/50/30/60) + U3 (150/70/30/80) => BB breakdownFromPromptUsage includes reasoning in outputTokens (150+80=230), reasoning=80, cacheRead=180
+        assert.equal(usageDeltas[0].last.outputTokens, 230);
+        assert.equal(usageDeltas[0].last.reasoningOutputTokens, 80);
+        assert.equal(usageDeltas[0].last.cacheReadInputTokens, 180);
+      },
+    );
+  }
+
+  // Part B: When agy rejects an in-place steer, proxy returns refused and BB falls back to session/cancel + resend.
+  {
+    const { root, env } = setupFakeAgy(t, agent);
+    const recordFile = join(root, 'steer-reject-record.jsonl');
+    const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    await withHost(
+      { ...env, AGY_TEST_STEER_IN_PLACE: 'reject', RECORD_FILE: recordFile },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(root, 'thr_steer_reject');
+        const started = await call('thread/start', {
+          ...base,
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_steer_reject' } },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+
+        assert.ok((await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_stpb222222',
+          input: [{ type: 'text', text: 'first prompt' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_steer_reject' } },
+        })).result);
+        await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'item.textDelta' && d.text === 'waiting on prompt 1'));
+
+        assert.ok((await call('turn/steer', {
+          ...base,
+          providerThreadId: sessionId,
+          expectedTurnId: 'turn-1',
+          clientRequestId: 'creq_stpb222223',
+          input: [{ type: 'text', text: 'steer rejected by agy' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_steer_reject' } },
+        })).result);
+        await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'item.textDelta' && d.text === 'fallback resend reply'));
+        await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+
+        const recorded = readRecorded();
+        assert.ok(recorded.some(m => m.method === 'session/cancel'), 'refused in-place steer must fall back to session/cancel + resend');
+      },
+    );
+  }
+
+  // Part C (#27): User turn/steer (permissionEscalation: "ask") on an unattended turn (permissionEscalation: "deny") succeeds through the real bridge.
+  {
+    const { root, env } = setupFakeAgy(t, agent);
+    await withHost(
+      { ...env, AGY_TEST_STEER_STREAM: '1' },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(root, 'thr_steer_unattended');
+        const started = await call('thread/start', {
+          ...base,
+          options: {
+            ...base.options,
+            permissionMode: 'accept-edits',
+            permissionScope: 'workspace',
+            approvalReviewer: 'user',
+            permissionEscalation: 'deny',
+            envVars: { BB_THREAD_ID: 'thr_steer_unattended' },
+          },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+
+        assert.ok((await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_stpc222222',
+          input: [{ type: 'text', text: 'child thread finished' }],
+          options: {
+            ...base.options,
+            permissionMode: 'accept-edits',
+            permissionScope: 'workspace',
+            approvalReviewer: 'user',
+            permissionEscalation: 'deny',
+            envVars: { BB_THREAD_ID: 'thr_steer_unattended' },
+          },
+        })).result);
+        await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'item.textDelta' && d.text === 'half written reply'));
+
+        const steerReply = await call('turn/steer', {
+          ...base,
+          providerThreadId: sessionId,
+          expectedTurnId: 'turn-1',
+          clientRequestId: 'creq_stpc222223',
+          input: [{ type: 'text', text: 'user redirect on unattended turn' }],
+          options: {
+            ...base.options,
+            permissionMode: 'accept-edits',
+            permissionScope: 'workspace',
+            approvalReviewer: 'user',
+            permissionEscalation: 'ask',
+            envVars: { BB_THREAD_ID: 'thr_steer_unattended' },
+          },
+        });
+        assert.ok(steerReply.result, `user turn/steer on unattended turn must not be rejected: ${JSON.stringify(steerReply)}`);
+        await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'item.textDelta' && d.text === 'fresh reply after steer'));
+        await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+      },
+    );
+  }
 });
 
 test('real host bridge forwards autoCompactOverride, lets bb machine env override it, rebuilds guardedly on change, and pins turn/steer', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
